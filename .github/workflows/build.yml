@@ -131,7 +131,7 @@ jobs:
                       setPadding(48, 48, 48, 48)
                   }
                   val info = TextView(this).apply {
-                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n⏸ = pausar / reanudar\n🎤 = micrófono sí / no (el audio interno se graba siempre)\n👁 = ocultar barra (vuelve desde la notificación)\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
+                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante (arrastrable):\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; mantén pulsado para borrar; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n⏸ = pausar / reanudar\n🎤 = micrófono sí / no (el audio interno se graba siempre)\n👁 = ocultar barra (vuelve desde la notificación)\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
                       textSize = 18f
                       gravity = Gravity.CENTER
                   }
@@ -238,31 +238,30 @@ jobs:
           package com.grabador.app
 
           import android.Manifest
+          import android.annotation.SuppressLint
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.app.Service
-          import android.graphics.drawable.GradientDrawable
-          import android.util.TypedValue
-          import android.view.ScaleGestureDetector
-          import android.widget.SeekBar
           import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
-          import android.annotation.SuppressLint
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.Outline
+          import android.graphics.PixelFormat
           import android.graphics.SurfaceTexture
+          import android.graphics.drawable.GradientDrawable
           import android.hardware.camera2.CameraCaptureSession
           import android.hardware.camera2.CameraCharacteristics
           import android.hardware.camera2.CameraDevice
           import android.hardware.camera2.CameraManager
-          import android.view.Surface
-          import android.view.TextureView
-          import android.widget.FrameLayout
-          import android.graphics.Bitmap
-          import android.graphics.Outline
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
           import android.media.AudioAttributes
           import android.media.AudioFormat
           import android.media.AudioPlaybackCaptureConfiguration
@@ -271,18 +270,9 @@ jobs:
           import android.media.MediaCodecInfo
           import android.media.MediaExtractor
           import android.media.MediaFormat
-          import android.media.MediaMuxer
-          import java.io.File
-          import java.nio.ByteBuffer
           import android.media.MediaMetadataRetriever
+          import android.media.MediaMuxer
           import android.media.MediaPlayer
-          import android.view.HapticFeedbackConstants
-          import android.view.ViewOutlineProvider
-          import android.graphics.BitmapFactory
-          import android.graphics.Color
-          import android.graphics.PixelFormat
-          import android.hardware.display.DisplayManager
-          import android.hardware.display.VirtualDisplay
           import android.media.MediaRecorder
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
@@ -293,24 +283,33 @@ jobs:
           import android.os.Looper
           import android.os.ParcelFileDescriptor
           import android.provider.MediaStore
+          import android.util.TypedValue
           import android.view.Gravity
+          import android.view.HapticFeedbackConstants
           import android.view.MotionEvent
+          import android.view.ScaleGestureDetector
+          import android.view.Surface
+          import android.view.TextureView
           import android.view.View
+          import android.view.ViewConfiguration
+          import android.view.ViewOutlineProvider
           import android.view.WindowManager
           import android.widget.Button
           import android.widget.EditText
+          import android.widget.FrameLayout
           import android.widget.ImageView
           import android.widget.LinearLayout
+          import android.widget.SeekBar
           import android.widget.TextView
           import android.widget.Toast
+          import java.io.File
+          import java.nio.ByteBuffer
 
           class RecorderService : Service() {
 
               private var projection: MediaProjection? = null
               private var recorder: MediaRecorder? = null
               private var display: VirtualDisplay? = null
-              private var videoUri: Uri? = null
-              private var pfd: ParcelFileDescriptor? = null
               private lateinit var wm: WindowManager
               private var bubble: View? = null
               private var dialog: View? = null
@@ -401,8 +400,8 @@ jobs:
               @Suppress("DEPRECATION")
               private fun startRecording(micOk: Boolean) {
                   val dm = resources.displayMetrics
-                  val w = dm.widthPixels / 2 * 2
-                  val h = dm.heightPixels / 2 * 2
+                  val w = (dm.widthPixels / 2) * 2
+                  val h = (dm.heightPixels / 2) * 2
 
                   val stamp = System.currentTimeMillis()
                   val vf = File(cacheDir, "v_" + stamp + ".mp4")
@@ -700,13 +699,58 @@ jobs:
                   }
               }
 
+              private fun attachDrag(view: View, params: WindowManager.LayoutParams) {
+                  val slop = ViewConfiguration.get(this).scaledTouchSlop
+                  var sx = 0f
+                  var sy = 0f
+                  var ox = 0
+                  var oy = 0
+                  var dragging = false
+                  view.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              sx = e.rawX
+                              sy = e.rawY
+                              ox = params.x
+                              oy = params.y
+                              dragging = false
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - sx
+                              val dy = e.rawY - sy
+                              if (!dragging && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
+                                  dragging = true
+                              }
+                              if (dragging) {
+                                  val isEnd = (params.gravity and Gravity.END) == Gravity.END
+                                  params.x = if (isEnd) ox - dx.toInt() else ox + dx.toInt()
+                                  params.y = oy + dy.toInt()
+                                  try { wm.updateViewLayout(view, params) } catch (x: Exception) { }
+                              }
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              dragging = false
+                          }
+                      }
+                      dragging
+                  }
+              }
+
               private fun showBubble() {
                   if (bubble != null) return
                   val col = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      alpha = 0.6f
-                      setBackgroundColor(Color.argb(136, 0, 0, 0))
+                      alpha = 0.72f
+                      setBackgroundColor(Color.argb(150, 0, 0, 0))
                   }
+                  val handle = TextView(this).apply {
+                      text = "⋮⋮"
+                      textSize = 14f
+                      setTextColor(Color.LTGRAY)
+                      gravity = Gravity.CENTER
+                      layoutParams = LinearLayout.LayoutParams(dp(44), dp(24))
+                  }
+                  col.addView(handle)
                   col.addView(mkBtn("T") { showInput() })
                   col.addView(mkBtn("🖼") { pickImage() })
                   col.addView(mkBtn("📷") { cycleCamera() })
@@ -723,8 +767,23 @@ jobs:
                   p.gravity = Gravity.TOP or Gravity.END
                   p.x = dp(4)
                   p.y = dp(80)
+                  attachDrag(handle, p)
                   wm.addView(col, p)
                   bubble = col
+              }
+
+              private fun removeSingleOverlay(v: View, mp: MediaPlayer? = null, pfd: ParcelFileDescriptor? = null) {
+                  texts.remove(v)
+                  try { wm.removeView(v) } catch (e: Exception) { }
+                  mp?.let {
+                      players.remove(it)
+                      try { it.release() } catch (e: Exception) { }
+                  }
+                  pfd?.let {
+                      pfds.remove(it)
+                      try { it.close() } catch (e: Exception) { }
+                  }
+                  Toast.makeText(this, "Elemento eliminado", Toast.LENGTH_SHORT).show()
               }
 
               private fun showInput() {
@@ -850,6 +909,13 @@ jobs:
                           return true
                       }
                   })
+                  val longPressHandler = Handler(Looper.getMainLooper())
+                  var longTriggered = false
+                  val longRunnable = Runnable {
+                      longTriggered = true
+                      try { tv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) } catch (x: Exception) { }
+                      removeSingleOverlay(tv)
+                  }
                   var sx = 0f
                   var sy = 0f
                   var ox = 0
@@ -857,20 +923,44 @@ jobs:
                   var anchor = true
                   tv.setOnTouchListener { _, e ->
                       det.onTouchEvent(e)
-                      if (e.actionMasked == MotionEvent.ACTION_DOWN) anchor = true
-                      if (e.pointerCount > 1 || det.isInProgress) {
-                          anchor = true
-                      } else if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) {
-                          if (anchor) {
-                              sx = e.rawX
-                              sy = e.rawY
-                              ox = p.x
-                              oy = p.y
-                              anchor = false
-                          } else {
-                              p.x = ox + (e.rawX - sx).toInt()
-                              p.y = oy + (e.rawY - sy).toInt()
-                              wm.updateViewLayout(tv, p)
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              anchor = true
+                              longTriggered = false
+                              longPressHandler.postDelayed(longRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+                          }
+                          MotionEvent.ACTION_POINTER_DOWN -> {
+                              longPressHandler.removeCallbacks(longRunnable)
+                              anchor = true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              if (e.pointerCount > 1 || det.isInProgress) {
+                                  longPressHandler.removeCallbacks(longRunnable)
+                                  anchor = true
+                              } else {
+                                  if (anchor) {
+                                      sx = e.rawX
+                                      sy = e.rawY
+                                      ox = p.x
+                                      oy = p.y
+                                      anchor = false
+                                  } else {
+                                      val dx = e.rawX - sx
+                                      val dy = e.rawY - sy
+                                      if (Math.abs(dx) > dp(8) || Math.abs(dy) > dp(8)) {
+                                          longPressHandler.removeCallbacks(longRunnable)
+                                      }
+                                      if (!longTriggered) {
+                                          p.x = ox + dx.toInt()
+                                          p.y = oy + dy.toInt()
+                                          wm.updateViewLayout(tv, p)
+                                      }
+                                  }
+                              }
+                          }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              longPressHandler.removeCallbacks(longRunnable)
+                              anchor = true
                           }
                       }
                       true
@@ -904,7 +994,13 @@ jobs:
                       }
                       val ratio = bmp.height.toFloat() / bmp.width.toFloat()
                       val screenW = resources.displayMetrics.widthPixels
-                      val c = makeFloating(iv, screenW / 2f, ratio, 0f, dp(20), dp(150))
+                      lateinit var c: FrameLayout
+                      c = makeFloating(
+                          iv, screenW / 2f, ratio, 0f, dp(20), dp(150),
+                          onSize = null,
+                          onTap = null,
+                          onLongPress = { removeSingleOverlay(c) }
+                      )
                       texts.add(c)
                   } catch (e: Exception) {
                       Toast.makeText(this, "No se pudo cargar la imagen", Toast.LENGTH_LONG).show()
@@ -954,14 +1050,20 @@ jobs:
                       pfds.add(pfd)
 
                       val screenW = resources.displayMetrics.widthPixels
-                      val c = makeFloating(tv, screenW / 2f, ratio, 0f, dp(20), dp(150), null) {
-                          muted = !muted
-                          val v = if (muted) 0f else 1f
-                          try { mp.setVolume(v, v) } catch (e: Exception) { }
-                          Toast.makeText(this, if (muted) "Video sin sonido" else "Video con sonido", Toast.LENGTH_SHORT).show()
-                      }
+                      lateinit var c: FrameLayout
+                      c = makeFloating(
+                          tv, screenW / 2f, ratio, 0f, dp(20), dp(150),
+                          onSize = null,
+                          onTap = {
+                              muted = !muted
+                              val v = if (muted) 0f else 1f
+                              try { mp.setVolume(v, v) } catch (e: Exception) { }
+                              Toast.makeText(this, if (muted) "Video sin sonido" else "Video con sonido", Toast.LENGTH_SHORT).show()
+                          },
+                          onLongPress = { removeSingleOverlay(c, mp, pfd) }
+                      )
                       texts.add(c)
-                      Toast.makeText(this, "Toca el video para activar o quitar su sonido", Toast.LENGTH_SHORT).show()
+                      Toast.makeText(this, "Toca el video para sonido; mantén pulsado para borrar", Toast.LENGTH_SHORT).show()
                   } catch (e: Exception) {
                       try { pfd.close() } catch (x: Exception) { }
                       Toast.makeText(this, "No se pudo abrir el video", Toast.LENGTH_LONG).show()
@@ -970,7 +1072,9 @@ jobs:
 
               private fun makeFloating(
                   content: View, w: Float, ratio: Float, rot: Float, x: Int, y: Int,
-                  onSize: ((Float) -> Unit)? = null, onTap: (() -> Unit)? = null
+                  onSize: ((Float) -> Unit)? = null,
+                  onTap: (() -> Unit)? = null,
+                  onLongPress: (() -> Unit)? = null
               ): FrameLayout {
                   val h = w * ratio
                   val d = Math.hypot(w.toDouble(), h.toDouble()).toInt()
@@ -983,7 +1087,7 @@ jobs:
                   p.height = d
                   p.x = x
                   p.y = y
-                  attachTransform(c, content, p, w, ratio, rot, onSize, onTap)
+                  attachTransform(c, content, p, w, ratio, rot, onSize, onTap, onLongPress)
                   wm.addView(c, p)
                   return c
               }
@@ -991,9 +1095,19 @@ jobs:
               private fun attachTransform(
                   c: FrameLayout, content: View, p: WindowManager.LayoutParams,
                   startW: Float, ratio: Float, startRot: Float,
-                  onSize: ((Float) -> Unit)?, onTap: (() -> Unit)?
+                  onSize: ((Float) -> Unit)?,
+                  onTap: (() -> Unit)?,
+                  onLongPress: (() -> Unit)?
               ) {
                   val screenW = resources.displayMetrics.widthPixels
+                  val longPressHandler = Handler(Looper.getMainLooper())
+                  var longTriggered = false
+                  val longRunnable = Runnable {
+                      longTriggered = true
+                      moved = true
+                      try { c.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) } catch (x: Exception) { }
+                      onLongPress?.invoke()
+                  }
                   var w = startW
                   var rawRot = startRot
                   var snapped = false
@@ -1009,6 +1123,14 @@ jobs:
                       val am = e.actionMasked
                       if (am == MotionEvent.ACTION_DOWN) {
                           moved = false
+                          longTriggered = false
+                          anchor = true
+                          if (onLongPress != null) {
+                              longPressHandler.postDelayed(longRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+                          }
+                      } else if (am == MotionEvent.ACTION_POINTER_DOWN) {
+                          longPressHandler.removeCallbacks(longRunnable)
+                          moved = true
                           anchor = true
                       }
                       if (e.pointerCount >= 2) {
@@ -1061,16 +1183,20 @@ jobs:
                                   ox = p.x
                                   oy = p.y
                                   anchor = false
-                              } else {
+                              } else if (!longTriggered) {
                                   val mx = e.rawX - sx
                                   val my = e.rawY - sy
-                                  if (Math.abs(mx) > dp(8) || Math.abs(my) > dp(8)) moved = true
+                                  if (Math.abs(mx) > dp(8) || Math.abs(my) > dp(8)) {
+                                      moved = true
+                                      longPressHandler.removeCallbacks(longRunnable)
+                                  }
                                   p.x = ox + mx.toInt()
                                   p.y = oy + my.toInt()
                                   wm.updateViewLayout(c, p)
                               }
-                          } else if (am == MotionEvent.ACTION_UP) {
-                              if (!moved) onTap?.invoke()
+                          } else if (am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_CANCEL) {
+                              longPressHandler.removeCallbacks(longRunnable)
+                              if (am == MotionEvent.ACTION_UP && !moved && !longTriggered) onTap?.invoke()
                           }
                       }
                       true
@@ -1177,7 +1303,7 @@ jobs:
                       lp.width = (ns * aspect).toInt()
                       lp.height = ns.toInt()
                       tv.layoutParams = lp
-                  }, null)
+                  }, null, null)
               }
 
               private fun clearTexts() {
@@ -1244,6 +1370,8 @@ jobs:
 
               fun stop() {
                   active = false
+                  try { play?.stop() } catch (e: Exception) { }
+                  try { mic?.stop() } catch (e: Exception) { }
                   try { thread?.join(3000) } catch (e: Exception) { }
               }
 
@@ -1303,44 +1431,64 @@ jobs:
                       val playBuf = ShortArray(frames * 2)
                       val micBuf = ShortArray(frames)
                       val pcm = ByteArray(frames * 4)
-                      var total = 0L
+                      val startNs = System.nanoTime()
+                      var pausedNs = 0L
+                      var pauseStartNs = 0L
+                      var wasPaused = false
+
                       play?.startRecording()
                       mic?.startRecording()
 
                       while (active) {
+                          if (paused) {
+                              if (!wasPaused) {
+                                  pauseStartNs = System.nanoTime()
+                                  wasPaused = true
+                              }
+                              Thread.sleep(15)
+                              continue
+                          } else if (wasPaused) {
+                              pausedNs += System.nanoTime() - pauseStartNs
+                              wasPaused = false
+                          }
+
                           var pn = 0
                           val pr = play
-                          if (pr != null) pn = readChunk(pr, playBuf, frames * 2)
+                          if (pr != null && active) pn = readChunk(pr, playBuf, frames * 2)
                           var mn = 0
                           val mr = mic
-                          if (mr != null) mn = readChunk(mr, micBuf, frames)
+                          if (mr != null && active) mn = readChunk(mr, micBuf, frames)
                           if (pn == 0 && mn == 0) {
                               Thread.sleep(5)
                               continue
                           }
-                          if (paused) continue
 
                           val useMic = micOn
+                          val hasPlay = pn >= 2
+                          val hasMicSample = useMic && mn > 0
+                          val gain = if (hasPlay && hasMicSample) 0.65f else 1.0f
+
                           for (i in 0 until frames) {
-                              var l = 0
-                              var r = 0
+                              var l = 0f
+                              var r = 0f
                               if (pn >= 2 * i + 2) {
-                                  l = playBuf[2 * i].toInt()
-                                  r = playBuf[2 * i + 1].toInt()
+                                  l += playBuf[2 * i].toFloat() * gain
+                                  r += playBuf[2 * i + 1].toFloat() * gain
                               }
                               if (useMic && mn > i) {
-                                  val x = micBuf[i].toInt()
+                                  val x = micBuf[i].toFloat() * gain
                                   l += x
                                   r += x
                               }
-                              if (l > 32767) l = 32767 else if (l < -32768) l = -32768
-                              if (r > 32767) r = 32767 else if (r < -32768) r = -32768
-                              pcm[4 * i] = (l and 0xFF).toByte()
-                              pcm[4 * i + 1] = ((l shr 8) and 0xFF).toByte()
-                              pcm[4 * i + 2] = (r and 0xFF).toByte()
-                              pcm[4 * i + 3] = ((r shr 8) and 0xFF).toByte()
+                              val li = l.toInt().coerceIn(-32768, 32767)
+                              val ri = r.toInt().coerceIn(-32768, 32767)
+                              pcm[4 * i] = (li and 0xFF).toByte()
+                              pcm[4 * i + 1] = ((li shr 8) and 0xFF).toByte()
+                              pcm[4 * i + 2] = (ri and 0xFF).toByte()
+                              pcm[4 * i + 3] = ((ri shr 8) and 0xFF).toByte()
                           }
 
+                          val ptsUs = ((System.nanoTime() - startNs - pausedNs) / 1000L).coerceAtLeast(0L)
                           drain()
                           val idx = c.dequeueInputBuffer(20000)
                           if (idx >= 0) {
@@ -1349,15 +1497,15 @@ jobs:
                                   ib.clear()
                                   ib.put(pcm, 0, frames * 4)
                               }
-                              c.queueInputBuffer(idx, 0, frames * 4, total * 1000000L / rate, 0)
-                              total += frames
+                              c.queueInputBuffer(idx, 0, frames * 4, ptsUs, 0)
                           }
                           drain()
                       }
 
+                      val finalPtsUs = ((System.nanoTime() - startNs - pausedNs) / 1000L).coerceAtLeast(0L)
                       val eosIdx = c.dequeueInputBuffer(100000)
                       if (eosIdx >= 0) {
-                          c.queueInputBuffer(eosIdx, 0, 0, total * 1000000L / rate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                          c.queueInputBuffer(eosIdx, 0, 0, finalPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                       }
                       var guard = 0
                       while (guard < 100 && !drain()) {
@@ -1366,9 +1514,7 @@ jobs:
                       }
                   } catch (e: Exception) {
                   } finally {
-                      try { play?.stop() } catch (e: Exception) { }
                       try { play?.release() } catch (e: Exception) { }
-                      try { mic?.stop() } catch (e: Exception) { }
                       try { mic?.release() } catch (e: Exception) { }
                       try { cd?.stop() } catch (e: Exception) { }
                       try { cd?.release() } catch (e: Exception) { }
