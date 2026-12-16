@@ -131,7 +131,7 @@ jobs:
                       setPadding(48, 48, 48, 48)
                   }
                   val info = TextView(this).apply {
-                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
+                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n⏸ = pausar / reanudar\n👁 = ocultar barra (vuelve desde la notificación)\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
                       textSize = 18f
                       gravity = Gravity.CENTER
                   }
@@ -142,6 +142,11 @@ jobs:
                   layout.addView(info)
                   layout.addView(btn)
                   setContentView(layout)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  RecorderService.instance?.ensureBar()
               }
 
               private fun begin() {
@@ -236,7 +241,12 @@ jobs:
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
+          import android.app.PendingIntent
           import android.app.Service
+          import android.graphics.drawable.GradientDrawable
+          import android.util.TypedValue
+          import android.view.ScaleGestureDetector
+          import android.widget.SeekBar
           import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
@@ -300,6 +310,9 @@ jobs:
               private var camState = 0
               private val players = mutableListOf<MediaPlayer>()
               private val pfds = mutableListOf<ParcelFileDescriptor>()
+              private var paused = false
+              private var barHidden = false
+              private var pauseBtn: Button? = null
               private var running = false
 
               companion object {
@@ -310,6 +323,19 @@ jobs:
 
               @Suppress("DEPRECATION")
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val act = intent?.action
+                  if (act != null) {
+                      if (running) {
+                          when (act) {
+                              "PAUSE" -> togglePause()
+                              "BAR" -> toggleBar()
+                              "STOP" -> stopAll()
+                          }
+                      } else {
+                          stopSelf()
+                      }
+                      return START_NOT_STICKY
+                  }
                   if (intent == null || running) return START_NOT_STICKY
                   wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
                   instance = this
@@ -319,10 +345,7 @@ jobs:
                   val channel = "rec"
                   val nm = getSystemService(NotificationManager::class.java)
                   nm.createNotificationChannel(NotificationChannel(channel, "Grabación", NotificationManager.IMPORTANCE_LOW))
-                  val notif = Notification.Builder(this, channel)
-                      .setContentTitle("Grabando pantalla")
-                      .setSmallIcon(android.R.drawable.ic_media_play)
-                      .build()
+                  val notif = buildNotification()
                   var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                   if (micOk) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                   val camOk = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -434,6 +457,78 @@ jobs:
                   bubble = null
               }
 
+              @Suppress("DEPRECATION")
+              private fun buildNotification(): Notification {
+                  fun act(a: String, label: String, icon: Int): Notification.Action {
+                      val pi = PendingIntent.getService(
+                          this, a.hashCode(),
+                          Intent(this, RecorderService::class.java).setAction(a),
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      return Notification.Action.Builder(icon, label, pi).build()
+                  }
+                  return Notification.Builder(this, "rec")
+                      .setContentTitle(if (paused) "Grabación en pausa" else "Grabando pantalla")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .addAction(act("PAUSE", if (paused) "Reanudar" else "Pausar", android.R.drawable.ic_media_pause))
+                      .addAction(act("BAR", if (barHidden) "Mostrar barra" else "Ocultar barra", android.R.drawable.ic_menu_view))
+                      .addAction(act("STOP", "Detener", android.R.drawable.ic_menu_close_clear_cancel))
+                      .build()
+              }
+
+              private fun updateNotification() {
+                  try {
+                      getSystemService(NotificationManager::class.java).notify(1, buildNotification())
+                  } catch (e: Exception) { }
+              }
+
+              private fun togglePause() {
+                  val r = recorder ?: return
+                  try {
+                      if (paused) {
+                          r.resume()
+                          paused = false
+                      } else {
+                          r.pause()
+                          paused = true
+                      }
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "No se pudo pausar: " + e.message, Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  pauseBtn?.text = if (paused) "▶" else "⏸"
+                  updateNotification()
+                  Toast.makeText(this, if (paused) "Grabación en pausa" else "Grabando de nuevo", Toast.LENGTH_SHORT).show()
+              }
+
+              fun ensureBar() {
+                  if (running && barHidden) toggleBar()
+              }
+
+              private fun toggleBar() {
+                  if (barHidden) {
+                      barHidden = false
+                      showBubble()
+                  } else {
+                      val nm = getSystemService(NotificationManager::class.java)
+                      if (!nm.areNotificationsEnabled()) {
+                          Toast.makeText(this, "Activa las notificaciones de la app para poder volver a mostrar la barra", Toast.LENGTH_LONG).show()
+                          return
+                      }
+                      bubble?.let { try { wm.removeView(it) } catch (e: Exception) { } }
+                      bubble = null
+                      pauseBtn = null
+                      barHidden = true
+                      Toast.makeText(this, "Barra oculta. Muéstrala desde la notificación", Toast.LENGTH_LONG).show()
+                  }
+                  updateNotification()
+              }
+
+              private fun isDark(c: Int): Boolean {
+                  val lum = (0.299 * Color.red(c) + 0.587 * Color.green(c) + 0.114 * Color.blue(c)) / 255.0
+                  return lum < 0.45
+              }
+
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
               private fun overlayParams(): WindowManager.LayoutParams {
@@ -459,6 +554,7 @@ jobs:
               }
 
               private fun showBubble() {
+                  if (bubble != null) return
                   val col = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       alpha = 0.6f
@@ -468,41 +564,99 @@ jobs:
                   col.addView(mkBtn("🖼") { pickImage() })
                   col.addView(mkBtn("📷") { cycleCamera() })
                   col.addView(mkBtn("🗑") { clearTexts() })
+                  val pb = mkBtn(if (paused) "▶" else "⏸") { togglePause() }
+                  pauseBtn = pb
+                  col.addView(pb)
+                  col.addView(mkBtn("👁") { toggleBar() })
                   col.addView(mkBtn("■") { stopAll() })
                   val p = overlayParams()
                   p.gravity = Gravity.TOP or Gravity.END
                   p.x = dp(4)
-                  p.y = dp(120)
+                  p.y = dp(80)
                   wm.addView(col, p)
                   bubble = col
               }
 
               private fun showInput() {
                   if (dialog != null) return
+                  var color = Color.WHITE
+                  var withBg = true
                   val box = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#EE222222"))
                       setPadding(dp(16), dp(16), dp(16), dp(16))
                   }
                   val et = EditText(this).apply {
                       hint = "Escribe tu texto"
-                      setTextColor(Color.BLACK)
+                      setTextColor(color)
                       setHintTextColor(Color.GRAY)
+                      textSize = 28f
+                      setBackgroundColor(Color.parseColor("#33FFFFFF"))
                   }
-                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  row.addView(Button(this).apply {
-                      text = "Cancelar"
-                      setOnClickListener { closeInput() }
-                  })
-                  row.addView(Button(this).apply {
-                      text = "Añadir"
-                      setOnClickListener {
-                          val s = et.text.toString().trim()
-                          closeInput()
-                          if (s.isNotEmpty()) addText(s)
-                      }
-                  })
                   box.addView(et)
+
+                  val colorRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                      setPadding(0, dp(10), 0, dp(10))
+                  }
+                  for (hex in listOf("#FFFFFF", "#000000", "#FFEB3B", "#FF5252", "#69F0AE", "#40C4FF", "#FF80AB")) {
+                      val cval = Color.parseColor(hex)
+                      val dot = View(this)
+                      val shape = GradientDrawable()
+                      shape.shape = GradientDrawable.OVAL
+                      shape.setColor(cval)
+                      shape.setStroke(dp(2), Color.GRAY)
+                      dot.background = shape
+                      val lp = LinearLayout.LayoutParams(dp(34), dp(34))
+                      lp.setMargins(dp(4), 0, dp(4), 0)
+                      dot.layoutParams = lp
+                      dot.setOnClickListener {
+                          color = cval
+                          et.setTextColor(cval)
+                          et.setBackgroundColor(if (isDark(cval)) Color.parseColor("#CCFFFFFF") else Color.parseColor("#33FFFFFF"))
+                      }
+                      colorRow.addView(dot)
+                  }
+                  box.addView(colorRow)
+
+                  val label = TextView(this)
+                  label.text = "Tamaño"
+                  label.setTextColor(Color.WHITE)
+                  box.addView(label)
+                  val seek = SeekBar(this)
+                  seek.max = 64
+                  seek.progress = 12
+                  seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
+                          et.textSize = (16 + progress).toFloat()
+                      }
+                      override fun onStartTrackingTouch(sb: SeekBar) { }
+                      override fun onStopTrackingTouch(sb: SeekBar) { }
+                  })
+                  box.addView(seek)
+
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val bgBtn = Button(this)
+                  bgBtn.text = "Fondo: sí"
+                  bgBtn.setOnClickListener {
+                      withBg = !withBg
+                      bgBtn.text = if (withBg) "Fondo: sí" else "Fondo: no"
+                  }
+                  val cancel = Button(this)
+                  cancel.text = "Cancelar"
+                  cancel.setOnClickListener { closeInput() }
+                  val ok = Button(this)
+                  ok.text = "Añadir"
+                  ok.setOnClickListener {
+                      val t = et.text.toString().trim()
+                      val sz = (16 + seek.progress).toFloat()
+                      closeInput()
+                      if (t.isNotEmpty()) addText(t, color, sz, withBg)
+                  }
+                  for (b in listOf(bgBtn, cancel, ok)) {
+                      row.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  }
                   box.addView(row)
 
                   val p = WindowManager.LayoutParams(
@@ -513,7 +667,7 @@ jobs:
                       PixelFormat.TRANSLUCENT
                   )
                   p.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                  p.y = dp(80)
+                  p.y = dp(60)
                   p.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
                           WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
                   wm.addView(box, p)
@@ -525,28 +679,45 @@ jobs:
                   dialog = null
               }
 
-              private fun addText(s: String) {
+              private fun addText(s: String, color: Int, sizeSp: Float, withBg: Boolean) {
                   val tv = TextView(this).apply {
                       text = s
-                      textSize = 28f
-                      setTextColor(Color.WHITE)
-                      setShadowLayer(6f, 2f, 2f, Color.BLACK)
-                      setBackgroundColor(Color.argb(90, 0, 0, 0))
+                      textSize = sizeSp
+                      setTextColor(color)
+                      setShadowLayer(6f, 2f, 2f, if (isDark(color)) Color.WHITE else Color.BLACK)
+                      if (withBg) {
+                          setBackgroundColor(if (isDark(color)) Color.argb(170, 255, 255, 255) else Color.argb(110, 0, 0, 0))
+                      }
                       setPadding(dp(10), dp(6), dp(10), dp(6))
                   }
                   val p = overlayParams()
                   p.x = dp(40)
                   p.y = dp(300)
+                  val det = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      override fun onScale(d: ScaleGestureDetector): Boolean {
+                          val ns = (tv.textSize * d.scaleFactor).coerceIn(dp(10).toFloat(), dp(160).toFloat())
+                          tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, ns)
+                          return true
+                      }
+                  })
                   var sx = 0f
                   var sy = 0f
                   var ox = 0
                   var oy = 0
+                  var anchor = true
                   tv.setOnTouchListener { _, e ->
-                      when (e.action) {
-                          MotionEvent.ACTION_DOWN -> {
-                              sx = e.rawX; sy = e.rawY; ox = p.x; oy = p.y
-                          }
-                          MotionEvent.ACTION_MOVE -> {
+                      det.onTouchEvent(e)
+                      if (e.actionMasked == MotionEvent.ACTION_DOWN) anchor = true
+                      if (e.pointerCount > 1 || det.isInProgress) {
+                          anchor = true
+                      } else if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) {
+                          if (anchor) {
+                              sx = e.rawX
+                              sy = e.rawY
+                              ox = p.x
+                              oy = p.y
+                              anchor = false
+                          } else {
                               p.x = ox + (e.rawX - sx).toInt()
                               p.y = oy + (e.rawY - sy).toInt()
                               wm.updateViewLayout(tv, p)
