@@ -131,7 +131,7 @@ jobs:
                       setPadding(48, 48, 48, 48)
                   }
                   val info = TextView(this).apply {
-                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante (arrastrable):\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; mantén pulsado para borrar; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n⏸ = pausar / reanudar\n🎤 = micrófono sí / no (audio interno + mic con nivel estable)\n👁 = ocultar barra (vuelve desde la notificación)\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
+                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n⏸ = pausar / reanudar\n🎤 = micrófono sí / no (el audio interno se graba siempre)\n👁 = ocultar barra (vuelve desde la notificación)\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
                       textSize = 18f
                       gravity = Gravity.CENTER
                   }
@@ -238,30 +238,31 @@ jobs:
           package com.grabador.app
 
           import android.Manifest
-          import android.annotation.SuppressLint
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.app.Service
+          import android.graphics.drawable.GradientDrawable
+          import android.util.TypedValue
+          import android.view.ScaleGestureDetector
+          import android.widget.SeekBar
           import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
-          import android.graphics.Bitmap
-          import android.graphics.BitmapFactory
-          import android.graphics.Color
-          import android.graphics.Outline
-          import android.graphics.PixelFormat
+          import android.annotation.SuppressLint
           import android.graphics.SurfaceTexture
-          import android.graphics.drawable.GradientDrawable
           import android.hardware.camera2.CameraCaptureSession
           import android.hardware.camera2.CameraCharacteristics
           import android.hardware.camera2.CameraDevice
           import android.hardware.camera2.CameraManager
-          import android.hardware.display.DisplayManager
-          import android.hardware.display.VirtualDisplay
+          import android.view.Surface
+          import android.view.TextureView
+          import android.widget.FrameLayout
+          import android.graphics.Bitmap
+          import android.graphics.Outline
           import android.media.AudioAttributes
           import android.media.AudioFormat
           import android.media.AudioPlaybackCaptureConfiguration
@@ -270,9 +271,18 @@ jobs:
           import android.media.MediaCodecInfo
           import android.media.MediaExtractor
           import android.media.MediaFormat
-          import android.media.MediaMetadataRetriever
           import android.media.MediaMuxer
+          import java.io.File
+          import java.nio.ByteBuffer
+          import android.media.MediaMetadataRetriever
           import android.media.MediaPlayer
+          import android.view.HapticFeedbackConstants
+          import android.view.ViewOutlineProvider
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
           import android.media.MediaRecorder
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
@@ -283,33 +293,24 @@ jobs:
           import android.os.Looper
           import android.os.ParcelFileDescriptor
           import android.provider.MediaStore
-          import android.util.TypedValue
           import android.view.Gravity
-          import android.view.HapticFeedbackConstants
           import android.view.MotionEvent
-          import android.view.ScaleGestureDetector
-          import android.view.Surface
-          import android.view.TextureView
           import android.view.View
-          import android.view.ViewConfiguration
-          import android.view.ViewOutlineProvider
           import android.view.WindowManager
           import android.widget.Button
           import android.widget.EditText
-          import android.widget.FrameLayout
           import android.widget.ImageView
           import android.widget.LinearLayout
-          import android.widget.SeekBar
           import android.widget.TextView
           import android.widget.Toast
-          import java.io.File
-          import java.nio.ByteBuffer
 
           class RecorderService : Service() {
 
               private var projection: MediaProjection? = null
               private var recorder: MediaRecorder? = null
               private var display: VirtualDisplay? = null
+              private var videoUri: Uri? = null
+              private var pfd: ParcelFileDescriptor? = null
               private lateinit var wm: WindowManager
               private var bubble: View? = null
               private var dialog: View? = null
@@ -337,19 +338,6 @@ jobs:
 
               override fun onBind(intent: Intent?): IBinder? = null
 
-              private fun cleanStaleCache() {
-                  try {
-                      cacheDir.listFiles()?.forEach { f ->
-                          val n = f.name
-                          if ((n.startsWith("v_") || n.startsWith("a_") || n.startsWith("m_")) &&
-                              (n.endsWith(".mp4") || n.endsWith(".m4a"))
-                          ) {
-                              try { f.delete() } catch (e: Exception) { }
-                          }
-                      }
-                  } catch (e: Exception) { }
-              }
-
               @Suppress("DEPRECATION")
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   val act = intent?.action
@@ -367,7 +355,6 @@ jobs:
                   }
                   if (intent == null || running) return START_NOT_STICKY
                   saving = false
-                  cleanStaleCache()
                   wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
                   instance = this
 
@@ -414,8 +401,8 @@ jobs:
               @Suppress("DEPRECATION")
               private fun startRecording(micOk: Boolean) {
                   val dm = resources.displayMetrics
-                  val w = (dm.widthPixels / 2) * 2
-                  val h = (dm.heightPixels / 2) * 2
+                  val w = dm.widthPixels / 2 * 2
+                  val h = dm.heightPixels / 2 * 2
 
                   val stamp = System.currentTimeMillis()
                   val vf = File(cacheDir, "v_" + stamp + ".mp4")
@@ -439,12 +426,14 @@ jobs:
                       r.surface, null, null
                   )
 
-                  val af = File(cacheDir, "a_" + stamp + ".m4a")
-                  val m = AudioMixer(projection!!, af, micOk)
-                  m.micOn = micOnState
-                  if (m.start()) {
-                      mixer = m
-                      audioFile = af
+                  if (micOk) {
+                      val af = File(cacheDir, "a_" + stamp + ".m4a")
+                      val m = AudioMixer(projection!!, af)
+                      m.micOn = micOnState
+                      if (m.start()) {
+                          mixer = m
+                          audioFile = af
+                      }
                   }
                   r.start()
                   recorder = r
@@ -480,14 +469,13 @@ jobs:
                   updateNotification()
                   Toast.makeText(this, "Guardando video…", Toast.LENGTH_SHORT).show()
                   Thread {
-                      val savedUri = finalizeVideo(vf, if (withAudio) af else null)
+                      val ok = finalizeVideo(vf, if (withAudio) af else null)
                       Handler(Looper.getMainLooper()).post {
-                          if (savedUri != null) {
-                              Toast.makeText(this, "Video guardado en Movies/Grabador", Toast.LENGTH_LONG).show()
-                              notifySavedVideo(savedUri)
-                          } else {
-                              Toast.makeText(this, "No se pudo guardar el video", Toast.LENGTH_LONG).show()
-                          }
+                          Toast.makeText(
+                              this,
+                              if (ok) "Video guardado en Movies/Grabador" else "No se pudo guardar el video",
+                              Toast.LENGTH_LONG
+                          ).show()
                           if (!running) {
                               saving = false
                               stopForeground(STOP_FOREGROUND_REMOVE)
@@ -497,51 +485,8 @@ jobs:
                   }.start()
               }
 
-              @Suppress("DEPRECATION")
-              private fun notifySavedVideo(uri: Uri) {
-                  try {
-                      val nm = getSystemService(NotificationManager::class.java)
-                      if (!nm.areNotificationsEnabled()) return
-                      nm.createNotificationChannel(
-                          NotificationChannel("rec_done", "Videos guardados", NotificationManager.IMPORTANCE_DEFAULT)
-                      )
-                      val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                          setDataAndType(uri, "video/mp4")
-                          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                      }
-                      val shareIntent = Intent.createChooser(
-                          Intent(Intent.ACTION_SEND).apply {
-                              type = "video/mp4"
-                              putExtra(Intent.EXTRA_STREAM, uri)
-                              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                          },
-                          "Compartir grabación"
-                      ).apply {
-                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                      }
-                      val openPi = PendingIntent.getActivity(
-                          this, 101, viewIntent,
-                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                      )
-                      val sharePi = PendingIntent.getActivity(
-                          this, 102, shareIntent,
-                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                      )
-                      val n = Notification.Builder(this, "rec_done")
-                          .setSmallIcon(android.R.drawable.ic_media_play)
-                          .setContentTitle("Grabación guardada")
-                          .setContentText("Guardada en Movies/Grabador")
-                          .setContentIntent(openPi)
-                          .setAutoCancel(true)
-                          .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_view, "Abrir", openPi).build())
-                          .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_share, "Compartir", sharePi).build())
-                          .build()
-                      nm.notify(2, n)
-                  } catch (e: Exception) { }
-              }
-
-              private fun finalizeVideo(vf: File?, af: File?): Uri? {
-                  if (vf == null || !vf.exists() || vf.length() == 0L) return null
+              private fun finalizeVideo(vf: File?, af: File?): Boolean {
+                  if (vf == null || !vf.exists() || vf.length() == 0L) return false
                   var src: File = vf
                   var merged: File? = null
                   if (af != null && af.exists() && af.length() > 0L) {
@@ -549,14 +494,12 @@ jobs:
                       merged = mf
                       try {
                           mergeAV(vf, af, mf)
-                          if (mf.exists() && mf.length() > 0L) {
-                              src = mf
-                          }
+                          src = mf
                       } catch (e: Exception) {
                           src = vf
                       }
                   }
-                  var savedUri: Uri? = null
+                  var ok = false
                   try {
                       val cv = ContentValues().apply {
                           put(MediaStore.Video.Media.DISPLAY_NAME, "Grabacion_" + System.currentTimeMillis() + ".mp4")
@@ -571,20 +514,19 @@ jobs:
                           }
                           val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
                           contentResolver.update(uri, done, null, null)
-                          savedUri = uri
+                          ok = true
                       }
                   } catch (e: Exception) { }
                   try { vf.delete() } catch (e: Exception) { }
                   try { af?.delete() } catch (e: Exception) { }
                   try { merged?.delete() } catch (e: Exception) { }
-                  return savedUri
+                  return ok
               }
 
               private fun mergeAV(video: File, audio: File, out: File) {
                   val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                   val vEx = MediaExtractor()
                   val aEx = MediaExtractor()
-                  var started = false
                   try {
                       vEx.setDataSource(video.absolutePath)
                       aEx.setDataSource(audio.absolutePath)
@@ -608,18 +550,13 @@ jobs:
                       }
                       if (vt < 0 || at < 0) throw IllegalStateException("tracks")
                       muxer.start()
-                      started = true
                       val buf = ByteBuffer.allocate(4 shl 20)
                       val info = MediaCodec.BufferInfo()
                       var vDone = false
                       var aDone = false
-                      var lastVideoPts = -1L
-                      var lastAudioPts = -1L
                       while (!(vDone && aDone)) {
                           val vTime = if (vDone) Long.MAX_VALUE else vEx.sampleTime
                           val aTime = if (aDone) Long.MAX_VALUE else aEx.sampleTime
-                          if (vTime < 0L && !vDone) { vDone = true; continue }
-                          if (aTime < 0L && !aDone) { aDone = true; continue }
                           val useV = vTime <= aTime
                           val ex = if (useV) vEx else aEx
                           val tr = if (useV) vt else at
@@ -629,24 +566,14 @@ jobs:
                               if (useV) vDone = true else aDone = true
                               continue
                           }
-                          var pts = ex.sampleTime
-                          if (useV) {
-                              if (pts <= lastVideoPts) pts = lastVideoPts + 1L
-                              lastVideoPts = pts
-                          } else {
-                              if (pts <= lastAudioPts) pts = lastAudioPts + 1L
-                              lastAudioPts = pts
-                          }
-                          info.set(0, n, pts, ex.sampleFlags)
+                          info.set(0, n, ex.sampleTime, ex.sampleFlags)
                           muxer.writeSampleData(tr, buf, info)
                           ex.advance()
                       }
                       muxer.stop()
-                      started = false
                   } finally {
                       try { vEx.release() } catch (e: Exception) { }
                       try { aEx.release() } catch (e: Exception) { }
-                      try { if (started) muxer.stop() } catch (e: Exception) { }
                       try { muxer.release() } catch (e: Exception) { }
                   }
               }
@@ -773,62 +700,13 @@ jobs:
                   }
               }
 
-              private fun attachDrag(view: View, params: WindowManager.LayoutParams) {
-                  val slop = ViewConfiguration.get(this).scaledTouchSlop
-                  var sx = 0f
-                  var sy = 0f
-                  var ox = 0
-                  var oy = 0
-                  var dragging = false
-                  view.setOnTouchListener { _, e ->
-                      when (e.actionMasked) {
-                          MotionEvent.ACTION_DOWN -> {
-                              sx = e.rawX
-                              sy = e.rawY
-                              ox = params.x
-                              oy = params.y
-                              dragging = false
-                          }
-                          MotionEvent.ACTION_MOVE -> {
-                              val dx = e.rawX - sx
-                              val dy = e.rawY - sy
-                              if (!dragging && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
-                                  dragging = true
-                              }
-                              if (dragging) {
-                                  val isEnd = (params.gravity and Gravity.END) == Gravity.END
-                                  params.x = if (isEnd) ox - dx.toInt() else ox + dx.toInt()
-                                  params.y = oy + dy.toInt()
-                                  try { wm.updateViewLayout(view, params) } catch (x: Exception) { }
-                              }
-                          }
-                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                              dragging = false
-                          }
-                      }
-                      dragging
-                  }
-              }
-
               private fun showBubble() {
-                  val existing = bubble
-                  if (existing != null) {
-                      try { wm.removeView(existing) } catch (e: Exception) { }
-                      bubble = null
-                  }
+                  if (bubble != null) return
                   val col = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      alpha = 0.85f
-                      setBackgroundColor(Color.argb(175, 0, 0, 0))
+                      alpha = 0.6f
+                      setBackgroundColor(Color.argb(136, 0, 0, 0))
                   }
-                  val handle = TextView(this).apply {
-                      text = "⋮⋮"
-                      textSize = 14f
-                      setTextColor(Color.LTGRAY)
-                      gravity = Gravity.CENTER
-                      layoutParams = LinearLayout.LayoutParams(dp(44), dp(24))
-                  }
-                  col.addView(handle)
                   col.addView(mkBtn("T") { showInput() })
                   col.addView(mkBtn("🖼") { pickImage() })
                   col.addView(mkBtn("📷") { cycleCamera() })
@@ -845,28 +723,8 @@ jobs:
                   p.gravity = Gravity.TOP or Gravity.END
                   p.x = dp(4)
                   p.y = dp(80)
-                  attachDrag(handle, p)
                   wm.addView(col, p)
                   bubble = col
-              }
-
-              private fun bringBubbleToFront() {
-                  if (!running || barHidden || bubble == null) return
-                  showBubble()
-              }
-
-              private fun removeSingleOverlay(v: View, mp: MediaPlayer? = null, pfd: ParcelFileDescriptor? = null) {
-                  texts.remove(v)
-                  try { wm.removeView(v) } catch (e: Exception) { }
-                  mp?.let {
-                      players.remove(it)
-                      try { it.release() } catch (e: Exception) { }
-                  }
-                  pfd?.let {
-                      pfds.remove(it)
-                      try { it.close() } catch (e: Exception) { }
-                  }
-                  Toast.makeText(this, "Elemento eliminado", Toast.LENGTH_SHORT).show()
               }
 
               private fun showInput() {
@@ -992,13 +850,6 @@ jobs:
                           return true
                       }
                   })
-                  val longPressHandler = Handler(Looper.getMainLooper())
-                  var longTriggered = false
-                  val longRunnable = Runnable {
-                      longTriggered = true
-                      try { tv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) } catch (x: Exception) { }
-                      removeSingleOverlay(tv)
-                  }
                   var sx = 0f
                   var sy = 0f
                   var ox = 0
@@ -1006,51 +857,26 @@ jobs:
                   var anchor = true
                   tv.setOnTouchListener { _, e ->
                       det.onTouchEvent(e)
-                      when (e.actionMasked) {
-                          MotionEvent.ACTION_DOWN -> {
-                              anchor = true
-                              longTriggered = false
-                              longPressHandler.postDelayed(longRunnable, ViewConfiguration.getLongPressTimeout().toLong())
-                          }
-                          MotionEvent.ACTION_POINTER_DOWN -> {
-                              longPressHandler.removeCallbacks(longRunnable)
-                              anchor = true
-                          }
-                          MotionEvent.ACTION_MOVE -> {
-                              if (e.pointerCount > 1 || det.isInProgress) {
-                                  longPressHandler.removeCallbacks(longRunnable)
-                                  anchor = true
-                              } else {
-                                  if (anchor) {
-                                      sx = e.rawX
-                                      sy = e.rawY
-                                      ox = p.x
-                                      oy = p.y
-                                      anchor = false
-                                  } else {
-                                      val dx = e.rawX - sx
-                                      val dy = e.rawY - sy
-                                      if (Math.abs(dx) > dp(8) || Math.abs(dy) > dp(8)) {
-                                          longPressHandler.removeCallbacks(longRunnable)
-                                      }
-                                      if (!longTriggered) {
-                                          p.x = ox + dx.toInt()
-                                          p.y = oy + dy.toInt()
-                                          wm.updateViewLayout(tv, p)
-                                      }
-                                  }
-                              }
-                          }
-                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                              longPressHandler.removeCallbacks(longRunnable)
-                              anchor = true
+                      if (e.actionMasked == MotionEvent.ACTION_DOWN) anchor = true
+                      if (e.pointerCount > 1 || det.isInProgress) {
+                          anchor = true
+                      } else if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) {
+                          if (anchor) {
+                              sx = e.rawX
+                              sy = e.rawY
+                              ox = p.x
+                              oy = p.y
+                              anchor = false
+                          } else {
+                              p.x = ox + (e.rawX - sx).toInt()
+                              p.y = oy + (e.rawY - sy).toInt()
+                              wm.updateViewLayout(tv, p)
                           }
                       }
                       true
                   }
                   wm.addView(tv, p)
                   texts.add(tv)
-                  bringBubbleToFront()
               }
 
               private fun pickImage() {
@@ -1078,15 +904,8 @@ jobs:
                       }
                       val ratio = bmp.height.toFloat() / bmp.width.toFloat()
                       val screenW = resources.displayMetrics.widthPixels
-                      lateinit var c: FrameLayout
-                      c = makeFloating(
-                          iv, screenW / 3f, ratio, 0f, dp(16), dp(150),
-                          onSize = null,
-                          onTap = null,
-                          onLongPress = { removeSingleOverlay(c) }
-                      )
+                      val c = makeFloating(iv, screenW / 2f, ratio, 0f, dp(20), dp(150))
                       texts.add(c)
-                      bringBubbleToFront()
                   } catch (e: Exception) {
                       Toast.makeText(this, "No se pudo cargar la imagen", Toast.LENGTH_LONG).show()
                   }
@@ -1135,21 +954,14 @@ jobs:
                       pfds.add(pfd)
 
                       val screenW = resources.displayMetrics.widthPixels
-                      lateinit var c: FrameLayout
-                      c = makeFloating(
-                          tv, screenW / 3f, ratio, 0f, dp(16), dp(150),
-                          onSize = null,
-                          onTap = {
-                              muted = !muted
-                              val v = if (muted) 0f else 1f
-                              try { mp.setVolume(v, v) } catch (e: Exception) { }
-                              Toast.makeText(this, if (muted) "Video sin sonido" else "Video con sonido", Toast.LENGTH_SHORT).show()
-                          },
-                          onLongPress = { removeSingleOverlay(c, mp, pfd) }
-                      )
+                      val c = makeFloating(tv, screenW / 2f, ratio, 0f, dp(20), dp(150), null) {
+                          muted = !muted
+                          val v = if (muted) 0f else 1f
+                          try { mp.setVolume(v, v) } catch (e: Exception) { }
+                          Toast.makeText(this, if (muted) "Video sin sonido" else "Video con sonido", Toast.LENGTH_SHORT).show()
+                      }
                       texts.add(c)
-                      bringBubbleToFront()
-                      Toast.makeText(this, "Toca el video para sonido; mantén pulsado para borrar", Toast.LENGTH_SHORT).show()
+                      Toast.makeText(this, "Toca el video para activar o quitar su sonido", Toast.LENGTH_SHORT).show()
                   } catch (e: Exception) {
                       try { pfd.close() } catch (x: Exception) { }
                       Toast.makeText(this, "No se pudo abrir el video", Toast.LENGTH_LONG).show()
@@ -1158,9 +970,7 @@ jobs:
 
               private fun makeFloating(
                   content: View, w: Float, ratio: Float, rot: Float, x: Int, y: Int,
-                  onSize: ((Float) -> Unit)? = null,
-                  onTap: (() -> Unit)? = null,
-                  onLongPress: (() -> Unit)? = null
+                  onSize: ((Float) -> Unit)? = null, onTap: (() -> Unit)? = null
               ): FrameLayout {
                   val h = w * ratio
                   val d = Math.hypot(w.toDouble(), h.toDouble()).toInt()
@@ -1173,7 +983,7 @@ jobs:
                   p.height = d
                   p.x = x
                   p.y = y
-                  attachTransform(c, content, p, w, ratio, rot, onSize, onTap, onLongPress)
+                  attachTransform(c, content, p, w, ratio, rot, onSize, onTap)
                   wm.addView(c, p)
                   return c
               }
@@ -1181,20 +991,9 @@ jobs:
               private fun attachTransform(
                   c: FrameLayout, content: View, p: WindowManager.LayoutParams,
                   startW: Float, ratio: Float, startRot: Float,
-                  onSize: ((Float) -> Unit)?,
-                  onTap: (() -> Unit)?,
-                  onLongPress: (() -> Unit)?
+                  onSize: ((Float) -> Unit)?, onTap: (() -> Unit)?
               ) {
                   val screenW = resources.displayMetrics.widthPixels
-                  val longPressHandler = Handler(Looper.getMainLooper())
-                  var longTriggered = false
-                  var moved = false
-                  val longRunnable = Runnable {
-                      longTriggered = true
-                      moved = true
-                      try { c.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) } catch (x: Exception) { }
-                      onLongPress?.invoke()
-                  }
                   var w = startW
                   var rawRot = startRot
                   var snapped = false
@@ -1203,20 +1002,13 @@ jobs:
                   var ox = 0
                   var oy = 0
                   var anchor = true
+                  var moved = false
                   var prevDist = 0f
                   var prevAng = 0f
                   c.setOnTouchListener { _, e ->
                       val am = e.actionMasked
                       if (am == MotionEvent.ACTION_DOWN) {
                           moved = false
-                          longTriggered = false
-                          anchor = true
-                          if (onLongPress != null) {
-                              longPressHandler.postDelayed(longRunnable, ViewConfiguration.getLongPressTimeout().toLong())
-                          }
-                      } else if (am == MotionEvent.ACTION_POINTER_DOWN) {
-                          longPressHandler.removeCallbacks(longRunnable)
-                          moved = true
                           anchor = true
                       }
                       if (e.pointerCount >= 2) {
@@ -1269,20 +1061,16 @@ jobs:
                                   ox = p.x
                                   oy = p.y
                                   anchor = false
-                              } else if (!longTriggered) {
+                              } else {
                                   val mx = e.rawX - sx
                                   val my = e.rawY - sy
-                                  if (Math.abs(mx) > dp(8) || Math.abs(my) > dp(8)) {
-                                      moved = true
-                                      longPressHandler.removeCallbacks(longRunnable)
-                                  }
+                                  if (Math.abs(mx) > dp(8) || Math.abs(my) > dp(8)) moved = true
                                   p.x = ox + mx.toInt()
                                   p.y = oy + my.toInt()
                                   wm.updateViewLayout(c, p)
                               }
-                          } else if (am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_CANCEL) {
-                              longPressHandler.removeCallbacks(longRunnable)
-                              if (am == MotionEvent.ACTION_UP && !moved && !longTriggered) onTap?.invoke()
+                          } else if (am == MotionEvent.ACTION_UP) {
+                              if (!moved) onTap?.invoke()
                           }
                       }
                       true
@@ -1303,7 +1091,6 @@ jobs:
                   }
                   try {
                       openCamera(camState == 1)
-                      bringBubbleToFront()
                       Toast.makeText(this, if (camState == 1) "Cámara frontal" else "Cámara trasera", Toast.LENGTH_SHORT).show()
                   } catch (e: Exception) {
                       Toast.makeText(this, "Error de cámara: " + e.message, Toast.LENGTH_LONG).show()
@@ -1390,7 +1177,7 @@ jobs:
                       lp.width = (ns * aspect).toInt()
                       lp.height = ns.toInt()
                       tv.layoutParams = lp
-                  }, null, null)
+                  }, null)
               }
 
               private fun clearTexts() {
@@ -1403,19 +1190,15 @@ jobs:
               }
           }
 
-          class AudioMixer(
-              private val projection: MediaProjection,
-              private val outFile: File,
-              private val allowMic: Boolean
-          ) {
+          class AudioMixer(private val projection: MediaProjection, private val outFile: File) {
 
               @Volatile var micOn = true
               @Volatile var paused = false
               @Volatile var wrote = false
               @Volatile private var active = false
               private var thread: Thread? = null
-              @Volatile private var play: AudioRecord? = null
-              @Volatile private var mic: AudioRecord? = null
+              private var play: AudioRecord? = null
+              private var mic: AudioRecord? = null
               private val rate = 44100
 
               @SuppressLint("MissingPermission")
@@ -1440,18 +1223,16 @@ jobs:
                   } catch (e: Exception) {
                       play = null
                   }
-                  if (allowMic) {
-                      try {
-                          val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                          val mr = AudioRecord(
-                              MediaRecorder.AudioSource.MIC, rate,
-                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                              Math.max(minBuf * 2, 16384)
-                          )
-                          if (mr.state == AudioRecord.STATE_INITIALIZED) mic = mr else mr.release()
-                      } catch (e: Exception) {
-                          mic = null
-                      }
+                  try {
+                      val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                      val mr = AudioRecord(
+                          MediaRecorder.AudioSource.MIC, rate,
+                          AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                          Math.max(minBuf * 2, 16384)
+                      )
+                      if (mr.state == AudioRecord.STATE_INITIALIZED) mic = mr else mr.release()
+                  } catch (e: Exception) {
+                      mic = null
                   }
                   if (play == null && mic == null) return false
                   active = true
@@ -1463,13 +1244,17 @@ jobs:
 
               fun stop() {
                   active = false
-                  try { play?.stop() } catch (e: Exception) { }
-                  try { mic?.stop() } catch (e: Exception) { }
                   try { thread?.join(3000) } catch (e: Exception) { }
               }
 
-              private fun readNonBlocking(r: AudioRecord, buf: ShortArray, n: Int): Int {
-                  return r.read(buf, 0, n, AudioRecord.READ_NON_BLOCKING)
+              private fun readChunk(r: AudioRecord, buf: ShortArray, n: Int): Int {
+                  var got = 0
+                  while (got < n && active) {
+                      val k = r.read(buf, got, n - got)
+                      if (k <= 0) break
+                      got += k
+                  }
+                  return got
               }
 
               private fun loop() {
@@ -1518,78 +1303,43 @@ jobs:
                       val playBuf = ShortArray(frames * 2)
                       val micBuf = ShortArray(frames)
                       val pcm = ByteArray(frames * 4)
-                      var totalFramesSent = 0L
-
+                      var total = 0L
                       play?.startRecording()
                       mic?.startRecording()
 
-                      val internalGain = 0.85f
-                      val micGain = 0.55f
-
                       while (active) {
-                          if (paused) {
-                              Thread.sleep(15)
-                              continue
-                          }
-
-                          var mn = 0
-                          val mr = mic
-                          if (mr != null && active) {
-                              val k = readNonBlocking(mr, micBuf, frames)
-                              if (k < 0) {
-                                  try { mr.release() } catch (e: Exception) { }
-                                  mic = null
-                              } else {
-                                  mn = k
-                              }
-                          }
-
                           var pn = 0
                           val pr = play
-                          if (pr != null && active) {
-                              val k = readNonBlocking(pr, playBuf, frames * 2)
-                              if (k < 0) {
-                                  try { pr.release() } catch (e: Exception) { }
-                                  play = null
-                              } else {
-                                  pn = k
-                              }
-                          }
-
-                          if (pn == 0 && mn == 0 && play == null && mic == null) {
-                              break
-                          }
+                          if (pr != null) pn = readChunk(pr, playBuf, frames * 2)
+                          var mn = 0
+                          val mr = mic
+                          if (mr != null) mn = readChunk(mr, micBuf, frames)
                           if (pn == 0 && mn == 0) {
-                              Thread.sleep(10)
+                              Thread.sleep(5)
                               continue
                           }
+                          if (paused) continue
 
-                          val useMic = micOn && mn > 0
-                          val validPlayFrames = pn / 2
-                          val validFrames = maxOf(if (useMic) mn else 0, validPlayFrames).coerceAtMost(frames)
-
+                          val useMic = micOn
                           for (i in 0 until frames) {
-                              var l = 0f
-                              var r = 0f
-                              if (i < validPlayFrames) {
-                                  l += playBuf[2 * i].toFloat() * internalGain
-                                  r += playBuf[2 * i + 1].toFloat() * internalGain
+                              var l = 0
+                              var r = 0
+                              if (pn >= 2 * i + 2) {
+                                  l = playBuf[2 * i].toInt()
+                                  r = playBuf[2 * i + 1].toInt()
                               }
-                              if (useMic && i < mn) {
-                                  val x = micBuf[i].toFloat() * micGain
+                              if (useMic && mn > i) {
+                                  val x = micBuf[i].toInt()
                                   l += x
                                   r += x
                               }
-                              val li = l.toInt().coerceIn(-32768, 32767)
-                              val ri = r.toInt().coerceIn(-32768, 32767)
-                              pcm[4 * i] = (li and 0xFF).toByte()
-                              pcm[4 * i + 1] = ((li shr 8) and 0xFF).toByte()
-                              pcm[4 * i + 2] = (ri and 0xFF).toByte()
-                              pcm[4 * i + 3] = ((ri shr 8) and 0xFF).toByte()
+                              if (l > 32767) l = 32767 else if (l < -32768) l = -32768
+                              if (r > 32767) r = 32767 else if (r < -32768) r = -32768
+                              pcm[4 * i] = (l and 0xFF).toByte()
+                              pcm[4 * i + 1] = ((l shr 8) and 0xFF).toByte()
+                              pcm[4 * i + 2] = (r and 0xFF).toByte()
+                              pcm[4 * i + 3] = ((r shr 8) and 0xFF).toByte()
                           }
-
-                          val byteCount = frames * 4
-                          val ptsUs = (totalFramesSent * 1_000_000L) / rate
 
                           drain()
                           val idx = c.dequeueInputBuffer(20000)
@@ -1597,18 +1347,17 @@ jobs:
                               val ib = c.getInputBuffer(idx)
                               if (ib != null) {
                                   ib.clear()
-                                  ib.put(pcm, 0, byteCount)
+                                  ib.put(pcm, 0, frames * 4)
                               }
-                              c.queueInputBuffer(idx, 0, byteCount, ptsUs, 0)
-                              totalFramesSent += validFrames.coerceAtLeast(1)
+                              c.queueInputBuffer(idx, 0, frames * 4, total * 1000000L / rate, 0)
+                              total += frames
                           }
                           drain()
                       }
 
-                      val finalPtsUs = (totalFramesSent * 1_000_000L) / rate
                       val eosIdx = c.dequeueInputBuffer(100000)
                       if (eosIdx >= 0) {
-                          c.queueInputBuffer(eosIdx, 0, 0, finalPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                          c.queueInputBuffer(eosIdx, 0, 0, total * 1000000L / rate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                       }
                       var guard = 0
                       while (guard < 100 && !drain()) {
@@ -1617,7 +1366,9 @@ jobs:
                       }
                   } catch (e: Exception) {
                   } finally {
+                      try { play?.stop() } catch (e: Exception) { }
                       try { play?.release() } catch (e: Exception) { }
+                      try { mic?.stop() } catch (e: Exception) { }
                       try { mic?.release() } catch (e: Exception) { }
                       try { cd?.stop() } catch (e: Exception) { }
                       try { cd?.release() } catch (e: Exception) { }
