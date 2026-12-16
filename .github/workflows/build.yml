@@ -131,7 +131,7 @@ jobs:
                       setPadding(48, 48, 48, 48)
                   }
                   val info = TextView(this).apply {
-                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🖼 = añadir imagen (arrastra; dos dedos para tamaño y giro)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
+                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
                       textSize = 18f
                       gravity = Gravity.CENTER
                   }
@@ -192,21 +192,37 @@ jobs:
           import android.app.Activity
           import android.content.Intent
           import android.os.Bundle
+          import android.widget.Toast
 
           class ImagePickerActivity : Activity() {
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   val i = Intent(Intent.ACTION_GET_CONTENT)
-                      .setType("image/*")
+                      .setType("*/*")
                       .addCategory(Intent.CATEGORY_OPENABLE)
+                      .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
                   startActivityForResult(i, 1)
               }
 
               override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
                   super.onActivityResult(requestCode, resultCode, data)
-                  if (resultCode == RESULT_OK) {
-                      data?.data?.let { RecorderService.instance?.addImage(it) }
+                  val uri = data?.data
+                  if (resultCode == RESULT_OK && uri != null) {
+                      try {
+                          val mime = contentResolver.getType(uri) ?: ""
+                          val svc = RecorderService.instance
+                          if (svc != null) {
+                              if (mime.startsWith("video")) {
+                                  val pfd = contentResolver.openFileDescriptor(uri, "r")
+                                  if (pfd != null) svc.addVideo(pfd)
+                              } else {
+                                  svc.addImage(uri)
+                              }
+                          }
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "No se pudo abrir el archivo", Toast.LENGTH_LONG).show()
+                      }
                   }
                   finish()
               }
@@ -236,6 +252,11 @@ jobs:
           import android.view.TextureView
           import android.widget.FrameLayout
           import android.graphics.Bitmap
+          import android.graphics.Outline
+          import android.media.MediaMetadataRetriever
+          import android.media.MediaPlayer
+          import android.view.HapticFeedbackConstants
+          import android.view.ViewOutlineProvider
           import android.graphics.BitmapFactory
           import android.graphics.Color
           import android.graphics.PixelFormat
@@ -277,6 +298,8 @@ jobs:
               private var camSession: CameraCaptureSession? = null
               private var camView: View? = null
               private var camState = 0
+              private val players = mutableListOf<MediaPlayer>()
+              private val pfds = mutableListOf<ParcelFileDescriptor>()
               private var running = false
 
               companion object {
@@ -552,7 +575,7 @@ jobs:
                       val opts = BitmapFactory.Options().apply { inSampleSize = sample }
                       val bmp: Bitmap = contentResolver.openInputStream(uri)?.use {
                           BitmapFactory.decodeStream(it, null, opts)
-                      } ?: return
+                      } ?: throw IllegalStateException("decode")
 
                       val iv = ImageView(this).apply {
                           setImageBitmap(bmp)
@@ -567,7 +590,67 @@ jobs:
                   }
               }
 
-              private fun makeFloating(content: View, w: Float, ratio: Float, rot: Float, x: Int, y: Int): FrameLayout {
+              fun addVideo(pfd: ParcelFileDescriptor) {
+                  if (!running) {
+                      try { pfd.close() } catch (e: Exception) { }
+                      return
+                  }
+                  try {
+                      val mmr = MediaMetadataRetriever()
+                      mmr.setDataSource(pfd.fileDescriptor)
+                      var vw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 16
+                      var vh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 9
+                      val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                      mmr.release()
+                      if (rot == 90 || rot == 270) {
+                          val t = vw
+                          vw = vh
+                          vh = t
+                      }
+                      if (vw <= 0 || vh <= 0) { vw = 16; vh = 9 }
+                      val ratio = vh.toFloat() / vw.toFloat()
+
+                      val mp = MediaPlayer()
+                      mp.setDataSource(pfd.fileDescriptor)
+                      mp.isLooping = true
+                      mp.setVolume(0f, 0f)
+                      var muted = true
+
+                      val tv = TextureView(this)
+                      tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                          override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                              try {
+                                  mp.setSurface(Surface(st))
+                                  mp.setOnPreparedListener { it.start() }
+                                  mp.prepareAsync()
+                              } catch (e: Exception) { }
+                          }
+                          override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) { }
+                          override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                          override fun onSurfaceTextureUpdated(st: SurfaceTexture) { }
+                      }
+                      players.add(mp)
+                      pfds.add(pfd)
+
+                      val screenW = resources.displayMetrics.widthPixels
+                      val c = makeFloating(tv, screenW / 2f, ratio, 0f, dp(20), dp(150), null) {
+                          muted = !muted
+                          val v = if (muted) 0f else 1f
+                          try { mp.setVolume(v, v) } catch (e: Exception) { }
+                          Toast.makeText(this, if (muted) "Video sin sonido" else "Video con sonido", Toast.LENGTH_SHORT).show()
+                      }
+                      texts.add(c)
+                      Toast.makeText(this, "Toca el video para activar o quitar su sonido", Toast.LENGTH_SHORT).show()
+                  } catch (e: Exception) {
+                      try { pfd.close() } catch (x: Exception) { }
+                      Toast.makeText(this, "No se pudo abrir el video", Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              private fun makeFloating(
+                  content: View, w: Float, ratio: Float, rot: Float, x: Int, y: Int,
+                  onSize: ((Float) -> Unit)? = null, onTap: (() -> Unit)? = null
+              ): FrameLayout {
                   val h = w * ratio
                   val d = Math.hypot(w.toDouble(), h.toDouble()).toInt()
                   val c = FrameLayout(this)
@@ -579,34 +662,58 @@ jobs:
                   p.height = d
                   p.x = x
                   p.y = y
-                  attachTransform(c, content, p, w, ratio)
+                  attachTransform(c, content, p, w, ratio, rot, onSize, onTap)
                   wm.addView(c, p)
                   return c
               }
 
-              private fun attachTransform(c: FrameLayout, content: View, p: WindowManager.LayoutParams, startW: Float, ratio: Float) {
+              private fun attachTransform(
+                  c: FrameLayout, content: View, p: WindowManager.LayoutParams,
+                  startW: Float, ratio: Float, startRot: Float,
+                  onSize: ((Float) -> Unit)?, onTap: (() -> Unit)?
+              ) {
                   val screenW = resources.displayMetrics.widthPixels
                   var w = startW
+                  var rawRot = startRot
+                  var snapped = false
                   var sx = 0f
                   var sy = 0f
                   var ox = 0
                   var oy = 0
                   var anchor = true
+                  var moved = false
                   var prevDist = 0f
                   var prevAng = 0f
                   c.setOnTouchListener { _, e ->
+                      val am = e.actionMasked
+                      if (am == MotionEvent.ACTION_DOWN) {
+                          moved = false
+                          anchor = true
+                      }
                       if (e.pointerCount >= 2) {
+                          moved = true
                           val dx = e.getX(0) - e.getX(1)
                           val dy = e.getY(0) - e.getY(1)
                           val dist = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
                           val ang = Math.toDegrees(Math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                          if (e.actionMasked == MotionEvent.ACTION_MOVE && prevDist > 0f) {
+                          if (am == MotionEvent.ACTION_MOVE && prevDist > 0f) {
                               w = (w * dist / prevDist).coerceIn(dp(50).toFloat(), screenW * 2f)
                               val h = w * ratio
                               var da = ang - prevAng
                               if (da > 180f) da -= 360f
                               if (da < -180f) da += 360f
-                              content.rotation = content.rotation + da
+                              rawRot += da
+                              val snap = Math.round(rawRot / 90f) * 90f
+                              if (Math.abs(rawRot - snap) <= 10f) {
+                                  content.rotation = snap
+                                  if (!snapped) {
+                                      snapped = true
+                                      try { c.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) } catch (x: Exception) { }
+                                  }
+                              } else {
+                                  content.rotation = rawRot
+                                  snapped = false
+                              }
                               val cx = p.x + p.width / 2
                               val cy = p.y + p.height / 2
                               val d = Math.hypot(w.toDouble(), h.toDouble()).toInt()
@@ -618,6 +725,7 @@ jobs:
                               lp.width = w.toInt()
                               lp.height = h.toInt()
                               content.layoutParams = lp
+                              onSize?.invoke(w)
                               wm.updateViewLayout(c, p)
                           }
                           prevDist = dist
@@ -625,18 +733,23 @@ jobs:
                           anchor = true
                       } else {
                           prevDist = 0f
-                          if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) {
-                              if (anchor || e.actionMasked == MotionEvent.ACTION_DOWN) {
+                          if (am == MotionEvent.ACTION_DOWN || am == MotionEvent.ACTION_MOVE) {
+                              if (anchor) {
                                   sx = e.rawX
                                   sy = e.rawY
                                   ox = p.x
                                   oy = p.y
                                   anchor = false
                               } else {
-                                  p.x = ox + (e.rawX - sx).toInt()
-                                  p.y = oy + (e.rawY - sy).toInt()
+                                  val mx = e.rawX - sx
+                                  val my = e.rawY - sy
+                                  if (Math.abs(mx) > dp(8) || Math.abs(my) > dp(8)) moved = true
+                                  p.x = ox + mx.toInt()
+                                  p.y = oy + my.toInt()
                                   wm.updateViewLayout(c, p)
                               }
+                          } else if (am == MotionEvent.ACTION_UP) {
+                              if (!moved) onTap?.invoke()
                           }
                       }
                       true
@@ -726,15 +839,33 @@ jobs:
                   }
 
                   val dm = resources.displayMetrics
-                  val w = dm.widthPixels / 3f
-                  val ratio = size.height.toFloat() / size.width.toFloat()
-                  val d = Math.hypot(w.toDouble(), (w * ratio).toDouble()).toInt()
-                  camView = makeFloating(tv, w, ratio, sensor.toFloat(), dm.widthPixels - d - dp(8), dm.heightPixels - d - dp(200))
+                  val s = dm.widthPixels / 3f
+                  val aspect = size.width.toFloat() / size.height.toFloat()
+                  val circle = FrameLayout(this)
+                  circle.outlineProvider = object : ViewOutlineProvider() {
+                      override fun getOutline(view: View, outline: Outline) {
+                          outline.setOval(0, 0, view.width, view.height)
+                      }
+                  }
+                  circle.clipToOutline = true
+                  circle.addView(tv, FrameLayout.LayoutParams((s * aspect).toInt(), s.toInt(), Gravity.CENTER))
+                  tv.rotation = sensor.toFloat()
+                  val d = Math.hypot(s.toDouble(), s.toDouble()).toInt()
+                  camView = makeFloating(circle, s, 1f, 0f, dm.widthPixels - d - dp(8), dm.heightPixels - d - dp(200), { ns ->
+                      val lp = tv.layoutParams as FrameLayout.LayoutParams
+                      lp.width = (ns * aspect).toInt()
+                      lp.height = ns.toInt()
+                      tv.layoutParams = lp
+                  }, null)
               }
 
               private fun clearTexts() {
                   texts.forEach { try { wm.removeView(it) } catch (e: Exception) { } }
                   texts.clear()
+                  players.forEach { try { it.release() } catch (e: Exception) { } }
+                  players.clear()
+                  pfds.forEach { try { it.close() } catch (e: Exception) { } }
+                  pfds.clear()
               }
           }
           EOF
