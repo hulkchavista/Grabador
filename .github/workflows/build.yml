@@ -1,0 +1,483 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Crear proyecto Android
+        run: |
+          mkdir -p app/src/main/java/com/grabador/app
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Grabador"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.grabador.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.grabador.app"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <application
+                  android:label="Grabador"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".RecorderService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection|microphone" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/grabador/app/MainActivity.kt <<'EOF'
+          package com.grabador.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(48, 48, 48, 48)
+                  }
+                  val info = TextView(this).apply {
+                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🗑 = borrar textos\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
+                      textSize = 18f
+                      gravity = Gravity.CENTER
+                  }
+                  val btn = Button(this).apply {
+                      text = "Iniciar grabación"
+                      setOnClickListener { begin() }
+                  }
+                  layout.addView(info)
+                  layout.addView(btn)
+                  setContentView(layout)
+              }
+
+              private fun begin() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Activa 'Mostrar sobre otras apps' y vuelve a pulsar", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  val need = mutableListOf<String>()
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.RECORD_AUDIO)
+                  }
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1) else askProjection()
+              }
+
+              override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
+                  askProjection()
+              }
+
+              private fun askProjection() {
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  startActivityForResult(mpm.createScreenCaptureIntent(), 2)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 2 && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, RecorderService::class.java)
+                          .putExtra("code", resultCode)
+                          .putExtra("data", data)
+                      startForegroundService(i)
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/grabador/app/RecorderService.kt <<'EOF'
+          package com.grabador.app
+
+          import android.Manifest
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.MediaRecorder
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.ParcelFileDescriptor
+          import android.provider.MediaStore
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class RecorderService : Service() {
+
+              private var projection: MediaProjection? = null
+              private var recorder: MediaRecorder? = null
+              private var display: VirtualDisplay? = null
+              private var videoUri: Uri? = null
+              private var pfd: ParcelFileDescriptor? = null
+              private lateinit var wm: WindowManager
+              private var bubble: View? = null
+              private var dialog: View? = null
+              private val texts = mutableListOf<View>()
+              private var running = false
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              @Suppress("DEPRECATION")
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent == null || running) return START_NOT_STICKY
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+                  val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+                  val channel = "rec"
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(channel, "Grabación", NotificationManager.IMPORTANCE_LOW))
+                  val notif = Notification.Builder(this, channel)
+                      .setContentTitle("Grabando pantalla")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .build()
+                  var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                  if (micOk) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                  startForeground(1, notif, type)
+
+                  val code = intent.getIntExtra("code", 0)
+                  val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
+                      intent.getParcelableExtra("data", Intent::class.java)
+                  else
+                      intent.getParcelableExtra("data")
+                  if (data == null) { stopSelf(); return START_NOT_STICKY }
+
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  projection = mpm.getMediaProjection(code, data)
+                  projection!!.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { if (running) stopAll() }
+                  }, Handler(Looper.getMainLooper()))
+
+                  try {
+                      startRecording(micOk)
+                      running = true
+                      showBubble()
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Error: " + e.message, Toast.LENGTH_LONG).show()
+                      running = true
+                      stopAll()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              @Suppress("DEPRECATION")
+              private fun startRecording(micOk: Boolean) {
+                  val dm = resources.displayMetrics
+                  val w = dm.widthPixels / 2 * 2
+                  val h = dm.heightPixels / 2 * 2
+
+                  val cv = ContentValues().apply {
+                      put(MediaStore.Video.Media.DISPLAY_NAME, "Grabacion_" + System.currentTimeMillis() + ".mp4")
+                      put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                      put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Grabador")
+                      put(MediaStore.Video.Media.IS_PENDING, 1)
+                  }
+                  videoUri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
+                  pfd = contentResolver.openFileDescriptor(videoUri!!, "w")
+
+                  val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else MediaRecorder()
+                  if (micOk) r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                  r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                  r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                  r.setOutputFile(pfd!!.fileDescriptor)
+                  r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                  if (micOk) {
+                      r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                      r.setAudioEncodingBitRate(128000)
+                      r.setAudioSamplingRate(44100)
+                  }
+                  r.setVideoSize(w, h)
+                  r.setVideoFrameRate(30)
+                  r.setVideoEncodingBitRate(8_000_000)
+                  r.prepare()
+
+                  display = projection!!.createVirtualDisplay(
+                      "rec", w, h, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      r.surface, null, null
+                  )
+                  r.start()
+                  recorder = r
+              }
+
+              private fun stopAll() {
+                  running = false
+                  try { recorder?.stop() } catch (e: Exception) { }
+                  try { recorder?.release() } catch (e: Exception) { }
+                  recorder = null
+                  display?.release()
+                  display = null
+                  val p = projection
+                  projection = null
+                  try { p?.stop() } catch (e: Exception) { }
+                  try { pfd?.close() } catch (e: Exception) { }
+                  pfd = null
+                  videoUri?.let {
+                      val cv = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                      try { contentResolver.update(it, cv, null, null) } catch (e: Exception) { }
+                      Toast.makeText(this, "Video guardado en Movies/Grabador", Toast.LENGTH_LONG).show()
+                  }
+                  videoUri = null
+                  removeOverlays()
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  stopSelf()
+              }
+
+              override fun onDestroy() {
+                  removeOverlays()
+                  super.onDestroy()
+              }
+
+              private fun removeOverlays() {
+                  closeInput()
+                  clearTexts()
+                  bubble?.let { try { wm.removeView(it) } catch (e: Exception) { } }
+                  bubble = null
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun overlayParams(): WindowManager.LayoutParams {
+                  val p = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  p.gravity = Gravity.TOP or Gravity.START
+                  return p
+              }
+
+              private fun mkBtn(label: String, action: () -> Unit): Button {
+                  return Button(this).apply {
+                      text = label
+                      textSize = 16f
+                      setPadding(0, 0, 0, 0)
+                      layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                      setOnClickListener { action() }
+                  }
+              }
+
+              private fun showBubble() {
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      alpha = 0.6f
+                      setBackgroundColor(Color.argb(136, 0, 0, 0))
+                  }
+                  col.addView(mkBtn("T") { showInput() })
+                  col.addView(mkBtn("🗑") { clearTexts() })
+                  col.addView(mkBtn("■") { stopAll() })
+                  val p = overlayParams()
+                  p.gravity = Gravity.TOP or Gravity.END
+                  p.x = dp(4)
+                  p.y = dp(120)
+                  wm.addView(col, p)
+                  bubble = col
+              }
+
+              private fun showInput() {
+                  if (dialog != null) return
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.WHITE)
+                      setPadding(dp(16), dp(16), dp(16), dp(16))
+                  }
+                  val et = EditText(this).apply {
+                      hint = "Escribe tu texto"
+                      setTextColor(Color.BLACK)
+                      setHintTextColor(Color.GRAY)
+                  }
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row.addView(Button(this).apply {
+                      text = "Cancelar"
+                      setOnClickListener { closeInput() }
+                  })
+                  row.addView(Button(this).apply {
+                      text = "Añadir"
+                      setOnClickListener {
+                          val s = et.text.toString().trim()
+                          closeInput()
+                          if (s.isNotEmpty()) addText(s)
+                      }
+                  })
+                  box.addView(et)
+                  box.addView(row)
+
+                  val p = WindowManager.LayoutParams(
+                      resources.displayMetrics.widthPixels - dp(48),
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      0,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  p.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                  p.y = dp(80)
+                  p.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+                          WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+                  wm.addView(box, p)
+                  dialog = box
+              }
+
+              private fun closeInput() {
+                  dialog?.let { try { wm.removeView(it) } catch (e: Exception) { } }
+                  dialog = null
+              }
+
+              private fun addText(s: String) {
+                  val tv = TextView(this).apply {
+                      text = s
+                      textSize = 28f
+                      setTextColor(Color.WHITE)
+                      setShadowLayer(6f, 2f, 2f, Color.BLACK)
+                      setBackgroundColor(Color.argb(90, 0, 0, 0))
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                  }
+                  val p = overlayParams()
+                  p.x = dp(40)
+                  p.y = dp(300)
+                  var sx = 0f
+                  var sy = 0f
+                  var ox = 0
+                  var oy = 0
+                  tv.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              sx = e.rawX; sy = e.rawY; ox = p.x; oy = p.y
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              p.x = ox + (e.rawX - sx).toInt()
+                              p.y = oy + (e.rawY - sy).toInt()
+                              wm.updateViewLayout(tv, p)
+                          }
+                      }
+                      true
+                  }
+                  wm.addView(tv, p)
+                  texts.add(tv)
+              }
+
+              private fun clearTexts() {
+                  texts.forEach { try { wm.removeView(it) } catch (e: Exception) { } }
+                  texts.clear()
+              }
+          }
+          EOF
+
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Grabador-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
