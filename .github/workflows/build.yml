@@ -131,7 +131,7 @@ jobs:
                       setPadding(48, 48, 48, 48)
                   }
                   val info = TextView(this).apply {
-                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante (arrastrable):\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; mantén pulsado para borrar; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n⏸ = pausar / reanudar\n🎤 = micrófono sí / no (el audio interno se graba siempre)\n👁 = ocultar barra (vuelve desde la notificación)\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
+                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante (arrastrable):\nT = añadir texto\n🖼 = imagen o video (arrastra; dos dedos: tamaño y giro; mantén pulsado para borrar; toca un video: sonido)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n⏸ = pausar / reanudar\n🎤 = micrófono sí / no (el audio interno se graba siempre si la app lo permite)\n👁 = ocultar barra (vuelve desde la notificación)\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
                       textSize = 18f
                       gravity = Gravity.CENTER
                   }
@@ -337,6 +337,19 @@ jobs:
 
               override fun onBind(intent: Intent?): IBinder? = null
 
+              private fun cleanStaleCache() {
+                  try {
+                      cacheDir.listFiles()?.forEach { f ->
+                          val n = f.name
+                          if ((n.startsWith("v_") || n.startsWith("a_") || n.startsWith("m_")) &&
+                              (n.endsWith(".mp4") || n.endsWith(".m4a"))
+                          ) {
+                              try { f.delete() } catch (e: Exception) { }
+                          }
+                      }
+                  } catch (e: Exception) { }
+              }
+
               @Suppress("DEPRECATION")
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   val act = intent?.action
@@ -354,6 +367,7 @@ jobs:
                   }
                   if (intent == null || running) return START_NOT_STICKY
                   saving = false
+                  cleanStaleCache()
                   wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
                   instance = this
 
@@ -425,14 +439,12 @@ jobs:
                       r.surface, null, null
                   )
 
-                  if (micOk) {
-                      val af = File(cacheDir, "a_" + stamp + ".m4a")
-                      val m = AudioMixer(projection!!, af)
-                      m.micOn = micOnState
-                      if (m.start()) {
-                          mixer = m
-                          audioFile = af
-                      }
+                  val af = File(cacheDir, "a_" + stamp + ".m4a")
+                  val m = AudioMixer(projection!!, af, micOk)
+                  m.micOn = micOnState
+                  if (m.start()) {
+                      mixer = m
+                      audioFile = af
                   }
                   r.start()
                   recorder = r
@@ -468,13 +480,14 @@ jobs:
                   updateNotification()
                   Toast.makeText(this, "Guardando video…", Toast.LENGTH_SHORT).show()
                   Thread {
-                      val ok = finalizeVideo(vf, if (withAudio) af else null)
+                      val savedUri = finalizeVideo(vf, if (withAudio) af else null)
                       Handler(Looper.getMainLooper()).post {
-                          Toast.makeText(
-                              this,
-                              if (ok) "Video guardado en Movies/Grabador" else "No se pudo guardar el video",
-                              Toast.LENGTH_LONG
-                          ).show()
+                          if (savedUri != null) {
+                              Toast.makeText(this, "Video guardado en Movies/Grabador", Toast.LENGTH_LONG).show()
+                              notifySavedVideo(savedUri)
+                          } else {
+                              Toast.makeText(this, "No se pudo guardar el video", Toast.LENGTH_LONG).show()
+                          }
                           if (!running) {
                               saving = false
                               stopForeground(STOP_FOREGROUND_REMOVE)
@@ -484,8 +497,51 @@ jobs:
                   }.start()
               }
 
-              private fun finalizeVideo(vf: File?, af: File?): Boolean {
-                  if (vf == null || !vf.exists() || vf.length() == 0L) return false
+              @Suppress("DEPRECATION")
+              private fun notifySavedVideo(uri: Uri) {
+                  try {
+                      val nm = getSystemService(NotificationManager::class.java)
+                      if (!nm.areNotificationsEnabled()) return
+                      nm.createNotificationChannel(
+                          NotificationChannel("rec_done", "Videos guardados", NotificationManager.IMPORTANCE_DEFAULT)
+                      )
+                      val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                          setDataAndType(uri, "video/mp4")
+                          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      val shareIntent = Intent.createChooser(
+                          Intent(Intent.ACTION_SEND).apply {
+                              type = "video/mp4"
+                              putExtra(Intent.EXTRA_STREAM, uri)
+                              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                          },
+                          "Compartir grabación"
+                      ).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      val openPi = PendingIntent.getActivity(
+                          this, 101, viewIntent,
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      val sharePi = PendingIntent.getActivity(
+                          this, 102, shareIntent,
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      val n = Notification.Builder(this, "rec_done")
+                          .setSmallIcon(android.R.drawable.ic_media_play)
+                          .setContentTitle("Grabación guardada")
+                          .setContentText("Guardada en Movies/Grabador")
+                          .setContentIntent(openPi)
+                          .setAutoCancel(true)
+                          .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_view, "Abrir", openPi).build())
+                          .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_share, "Compartir", sharePi).build())
+                          .build()
+                      nm.notify(2, n)
+                  } catch (e: Exception) { }
+              }
+
+              private fun finalizeVideo(vf: File?, af: File?): Uri? {
+                  if (vf == null || !vf.exists() || vf.length() == 0L) return null
                   var src: File = vf
                   var merged: File? = null
                   if (af != null && af.exists() && af.length() > 0L) {
@@ -493,12 +549,14 @@ jobs:
                       merged = mf
                       try {
                           mergeAV(vf, af, mf)
-                          src = mf
+                          if (mf.exists() && mf.length() > 0L) {
+                              src = mf
+                          }
                       } catch (e: Exception) {
                           src = vf
                       }
                   }
-                  var ok = false
+                  var savedUri: Uri? = null
                   try {
                       val cv = ContentValues().apply {
                           put(MediaStore.Video.Media.DISPLAY_NAME, "Grabacion_" + System.currentTimeMillis() + ".mp4")
@@ -513,19 +571,20 @@ jobs:
                           }
                           val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
                           contentResolver.update(uri, done, null, null)
-                          ok = true
+                          savedUri = uri
                       }
                   } catch (e: Exception) { }
                   try { vf.delete() } catch (e: Exception) { }
                   try { af?.delete() } catch (e: Exception) { }
                   try { merged?.delete() } catch (e: Exception) { }
-                  return ok
+                  return savedUri
               }
 
               private fun mergeAV(video: File, audio: File, out: File) {
                   val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                   val vEx = MediaExtractor()
                   val aEx = MediaExtractor()
+                  var started = false
                   try {
                       vEx.setDataSource(video.absolutePath)
                       aEx.setDataSource(audio.absolutePath)
@@ -549,13 +608,18 @@ jobs:
                       }
                       if (vt < 0 || at < 0) throw IllegalStateException("tracks")
                       muxer.start()
+                      started = true
                       val buf = ByteBuffer.allocate(4 shl 20)
                       val info = MediaCodec.BufferInfo()
                       var vDone = false
                       var aDone = false
+                      var lastVideoPts = -1L
+                      var lastAudioPts = -1L
                       while (!(vDone && aDone)) {
                           val vTime = if (vDone) Long.MAX_VALUE else vEx.sampleTime
                           val aTime = if (aDone) Long.MAX_VALUE else aEx.sampleTime
+                          if (vTime < 0L && !vDone) { vDone = true; continue }
+                          if (aTime < 0L && !aDone) { aDone = true; continue }
                           val useV = vTime <= aTime
                           val ex = if (useV) vEx else aEx
                           val tr = if (useV) vt else at
@@ -565,14 +629,24 @@ jobs:
                               if (useV) vDone = true else aDone = true
                               continue
                           }
-                          info.set(0, n, ex.sampleTime, ex.sampleFlags)
+                          var pts = ex.sampleTime
+                          if (useV) {
+                              if (pts <= lastVideoPts) pts = lastVideoPts + 1L
+                              lastVideoPts = pts
+                          } else {
+                              if (pts <= lastAudioPts) pts = lastAudioPts + 1L
+                              lastAudioPts = pts
+                          }
+                          info.set(0, n, pts, ex.sampleFlags)
                           muxer.writeSampleData(tr, buf, info)
                           ex.advance()
                       }
                       muxer.stop()
+                      started = false
                   } finally {
                       try { vEx.release() } catch (e: Exception) { }
                       try { aEx.release() } catch (e: Exception) { }
+                      try { if (started) muxer.stop() } catch (e: Exception) { }
                       try { muxer.release() } catch (e: Exception) { }
                   }
               }
@@ -1316,15 +1390,19 @@ jobs:
               }
           }
 
-          class AudioMixer(private val projection: MediaProjection, private val outFile: File) {
+          class AudioMixer(
+              private val projection: MediaProjection,
+              private val outFile: File,
+              private val allowMic: Boolean
+          ) {
 
               @Volatile var micOn = true
               @Volatile var paused = false
               @Volatile var wrote = false
               @Volatile private var active = false
               private var thread: Thread? = null
-              private var play: AudioRecord? = null
-              private var mic: AudioRecord? = null
+              @Volatile private var play: AudioRecord? = null
+              @Volatile private var mic: AudioRecord? = null
               private val rate = 44100
 
               @SuppressLint("MissingPermission")
@@ -1349,16 +1427,18 @@ jobs:
                   } catch (e: Exception) {
                       play = null
                   }
-                  try {
-                      val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                      val mr = AudioRecord(
-                          MediaRecorder.AudioSource.MIC, rate,
-                          AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                          Math.max(minBuf * 2, 16384)
-                      )
-                      if (mr.state == AudioRecord.STATE_INITIALIZED) mic = mr else mr.release()
-                  } catch (e: Exception) {
-                      mic = null
+                  if (allowMic) {
+                      try {
+                          val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                          val mr = AudioRecord(
+                              MediaRecorder.AudioSource.MIC, rate,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                              Math.max(minBuf * 2, 16384)
+                          )
+                          if (mr.state == AudioRecord.STATE_INITIALIZED) mic = mr else mr.release()
+                      } catch (e: Exception) {
+                          mic = null
+                      }
                   }
                   if (play == null && mic == null) return false
                   active = true
@@ -1373,6 +1453,11 @@ jobs:
                   try { play?.stop() } catch (e: Exception) { }
                   try { mic?.stop() } catch (e: Exception) { }
                   try { thread?.join(3000) } catch (e: Exception) { }
+              }
+
+              private fun readNonBlocking(r: AudioRecord, buf: ShortArray, n: Int): Int {
+                  val k = r.read(buf, 0, n, AudioRecord.READ_NON_BLOCKING)
+                  return k
               }
 
               private fun readChunk(r: AudioRecord, buf: ShortArray, n: Int): Int {
@@ -1435,6 +1520,7 @@ jobs:
                       var pausedNs = 0L
                       var pauseStartNs = 0L
                       var wasPaused = false
+                      var lastPtsUs = -1L
 
                       play?.startRecording()
                       mic?.startRecording()
@@ -1452,23 +1538,46 @@ jobs:
                               wasPaused = false
                           }
 
-                          var pn = 0
-                          val pr = play
-                          if (pr != null && active) pn = readChunk(pr, playBuf, frames * 2)
                           var mn = 0
                           val mr = mic
-                          if (mr != null && active) mn = readChunk(mr, micBuf, frames)
-                          if (pn == 0 && mn == 0) {
+                          if (mr != null && active) {
+                              mn = readChunk(mr, micBuf, frames)
+                              if (mn < 0) {
+                                  try { mr.release() } catch (e: Exception) { }
+                                  mic = null
+                                  mn = 0
+                              }
+                          }
+
+                          var pn = 0
+                          val pr = play
+                          if (pr != null && active) {
+                              val wantSamples = if (mn > 0) mn * 2 else frames * 2
+                              val k = readNonBlocking(pr, playBuf, wantSamples)
+                              if (k < 0) {
+                                  try { pr.release() } catch (e: Exception) { }
+                                  play = null
+                                  pn = 0
+                              } else {
+                                  pn = k
+                              }
+                          }
+
+                          val outFrames = when {
+                              mn > 0 -> mn
+                              pn >= 2 -> pn / 2
+                              else -> 0
+                          }
+                          if (outFrames == 0) {
                               Thread.sleep(5)
                               continue
                           }
 
-                          val useMic = micOn
+                          val useMic = micOn && mn > 0
                           val hasPlay = pn >= 2
-                          val hasMicSample = useMic && mn > 0
-                          val gain = if (hasPlay && hasMicSample) 0.65f else 1.0f
+                          val gain = if (hasPlay && useMic) 0.65f else 1.0f
 
-                          for (i in 0 until frames) {
+                          for (i in 0 until outFrames) {
                               var l = 0f
                               var r = 0f
                               if (pn >= 2 * i + 2) {
@@ -1488,21 +1597,26 @@ jobs:
                               pcm[4 * i + 3] = ((ri shr 8) and 0xFF).toByte()
                           }
 
-                          val ptsUs = ((System.nanoTime() - startNs - pausedNs) / 1000L).coerceAtLeast(0L)
+                          val byteCount = outFrames * 4
+                          var ptsUs = ((System.nanoTime() - startNs - pausedNs) / 1000L).coerceAtLeast(0L)
+                          if (ptsUs <= lastPtsUs) ptsUs = lastPtsUs + 1L
+                          lastPtsUs = ptsUs
+
                           drain()
                           val idx = c.dequeueInputBuffer(20000)
                           if (idx >= 0) {
                               val ib = c.getInputBuffer(idx)
                               if (ib != null) {
                                   ib.clear()
-                                  ib.put(pcm, 0, frames * 4)
+                                  ib.put(pcm, 0, byteCount)
                               }
-                              c.queueInputBuffer(idx, 0, frames * 4, ptsUs, 0)
+                              c.queueInputBuffer(idx, 0, byteCount, ptsUs, 0)
                           }
                           drain()
                       }
 
-                      val finalPtsUs = ((System.nanoTime() - startNs - pausedNs) / 1000L).coerceAtLeast(0L)
+                      var finalPtsUs = ((System.nanoTime() - startNs - pausedNs) / 1000L).coerceAtLeast(0L)
+                      if (finalPtsUs <= lastPtsUs) finalPtsUs = lastPtsUs + 1L
                       val eosIdx = c.dequeueInputBuffer(100000)
                       if (eosIdx >= 0) {
                           c.queueInputBuffer(eosIdx, 0, 0, finalPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
