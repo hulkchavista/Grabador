@@ -78,6 +78,8 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
               <application
                   android:label="Grabador"
                   android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
@@ -96,7 +98,7 @@ jobs:
                   <service
                       android:name=".RecorderService"
                       android:exported="false"
-                      android:foregroundServiceType="mediaProjection|microphone" />
+                      android:foregroundServiceType="mediaProjection|microphone|camera" />
               </application>
           </manifest>
           EOF
@@ -129,7 +131,7 @@ jobs:
                       setPadding(48, 48, 48, 48)
                   }
                   val info = TextView(this).apply {
-                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🖼 = añadir imagen (arrastra y pellizca para cambiar tamaño)\n🗑 = borrar todo\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
+                      text = "Grabador de pantalla\n\nAl iniciar aparecerá una barra flotante:\nT = añadir texto\n🖼 = añadir imagen (arrastra; dos dedos para tamaño y giro)\n📷 = cámara (frontal, trasera, apagar)\n🗑 = borrar todo\n■ = detener y guardar\n\nLos videos se guardan en Movies/Grabador."
                       textSize = 18f
                       gravity = Gravity.CENTER
                   }
@@ -151,6 +153,9 @@ jobs:
                   val need = mutableListOf<String>()
                   if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                       need.add(Manifest.permission.RECORD_AUDIO)
+                  }
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.CAMERA)
                   }
                   if (Build.VERSION.SDK_INT >= 33 &&
                       checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -221,6 +226,15 @@ jobs:
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
+          import android.annotation.SuppressLint
+          import android.graphics.SurfaceTexture
+          import android.hardware.camera2.CameraCaptureSession
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraDevice
+          import android.hardware.camera2.CameraManager
+          import android.view.Surface
+          import android.view.TextureView
+          import android.widget.FrameLayout
           import android.graphics.Bitmap
           import android.graphics.BitmapFactory
           import android.graphics.Color
@@ -239,7 +253,6 @@ jobs:
           import android.provider.MediaStore
           import android.view.Gravity
           import android.view.MotionEvent
-          import android.view.ScaleGestureDetector
           import android.view.View
           import android.view.WindowManager
           import android.widget.Button
@@ -260,6 +273,10 @@ jobs:
               private var bubble: View? = null
               private var dialog: View? = null
               private val texts = mutableListOf<View>()
+              private var camDevice: CameraDevice? = null
+              private var camSession: CameraCaptureSession? = null
+              private var camView: View? = null
+              private var camState = 0
               private var running = false
 
               companion object {
@@ -285,7 +302,12 @@ jobs:
                       .build()
                   var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                   if (micOk) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                  startForeground(1, notif, type)
+                  val camOk = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                  try {
+                      startForeground(1, notif, if (camOk) type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else type)
+                  } catch (e: Exception) {
+                      startForeground(1, notif, type)
+                  }
 
                   val code = intent.getIntExtra("code", 0)
                   val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
@@ -382,6 +404,7 @@ jobs:
               }
 
               private fun removeOverlays() {
+                  closeCamera()
                   closeInput()
                   clearTexts()
                   bubble?.let { try { wm.removeView(it) } catch (e: Exception) { } }
@@ -420,6 +443,7 @@ jobs:
                   }
                   col.addView(mkBtn("T") { showInput() })
                   col.addView(mkBtn("🖼") { pickImage() })
+                  col.addView(mkBtn("📷") { cycleCamera() })
                   col.addView(mkBtn("🗑") { clearTexts() })
                   col.addView(mkBtn("■") { stopAll() })
                   val p = overlayParams()
@@ -536,48 +560,176 @@ jobs:
                       }
                       val ratio = bmp.height.toFloat() / bmp.width.toFloat()
                       val screenW = resources.displayMetrics.widthPixels
-                      val p = overlayParams()
-                      p.width = screenW / 2
-                      p.height = (p.width * ratio).toInt()
-                      p.x = dp(40)
-                      p.y = dp(200)
+                      val c = makeFloating(iv, screenW / 2f, ratio, 0f, dp(20), dp(150))
+                      texts.add(c)
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "No se pudo cargar la imagen", Toast.LENGTH_LONG).show()
+                  }
+              }
 
-                      val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                          override fun onScale(d: ScaleGestureDetector): Boolean {
-                              val nw = (p.width * d.scaleFactor).toInt().coerceIn(dp(60), screenW * 2)
-                              p.width = nw
-                              p.height = (nw * ratio).toInt()
-                              wm.updateViewLayout(iv, p)
-                              return true
+              private fun makeFloating(content: View, w: Float, ratio: Float, rot: Float, x: Int, y: Int): FrameLayout {
+                  val h = w * ratio
+                  val d = Math.hypot(w.toDouble(), h.toDouble()).toInt()
+                  val c = FrameLayout(this)
+                  c.addView(content, FrameLayout.LayoutParams(w.toInt(), h.toInt(), Gravity.CENTER))
+                  content.rotation = rot
+                  val p = overlayParams()
+                  p.flags = p.flags or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                  p.width = d
+                  p.height = d
+                  p.x = x
+                  p.y = y
+                  attachTransform(c, content, p, w, ratio)
+                  wm.addView(c, p)
+                  return c
+              }
+
+              private fun attachTransform(c: FrameLayout, content: View, p: WindowManager.LayoutParams, startW: Float, ratio: Float) {
+                  val screenW = resources.displayMetrics.widthPixels
+                  var w = startW
+                  var sx = 0f
+                  var sy = 0f
+                  var ox = 0
+                  var oy = 0
+                  var anchor = true
+                  var prevDist = 0f
+                  var prevAng = 0f
+                  c.setOnTouchListener { _, e ->
+                      if (e.pointerCount >= 2) {
+                          val dx = e.getX(0) - e.getX(1)
+                          val dy = e.getY(0) - e.getY(1)
+                          val dist = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                          val ang = Math.toDegrees(Math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                          if (e.actionMasked == MotionEvent.ACTION_MOVE && prevDist > 0f) {
+                              w = (w * dist / prevDist).coerceIn(dp(50).toFloat(), screenW * 2f)
+                              val h = w * ratio
+                              var da = ang - prevAng
+                              if (da > 180f) da -= 360f
+                              if (da < -180f) da += 360f
+                              content.rotation = content.rotation + da
+                              val cx = p.x + p.width / 2
+                              val cy = p.y + p.height / 2
+                              val d = Math.hypot(w.toDouble(), h.toDouble()).toInt()
+                              p.width = d
+                              p.height = d
+                              p.x = cx - d / 2
+                              p.y = cy - d / 2
+                              val lp = content.layoutParams as FrameLayout.LayoutParams
+                              lp.width = w.toInt()
+                              lp.height = h.toInt()
+                              content.layoutParams = lp
+                              wm.updateViewLayout(c, p)
                           }
-                      })
-
-                      var sx = 0f
-                      var sy = 0f
-                      var ox = 0
-                      var oy = 0
-                      var anchor = true
-                      iv.setOnTouchListener { _, e ->
-                          scale.onTouchEvent(e)
-                          if (e.pointerCount > 1) {
-                              anchor = true
-                          } else if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) {
+                          prevDist = dist
+                          prevAng = ang
+                          anchor = true
+                      } else {
+                          prevDist = 0f
+                          if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE) {
                               if (anchor || e.actionMasked == MotionEvent.ACTION_DOWN) {
-                                  sx = e.rawX; sy = e.rawY; ox = p.x; oy = p.y
+                                  sx = e.rawX
+                                  sy = e.rawY
+                                  ox = p.x
+                                  oy = p.y
                                   anchor = false
                               } else {
                                   p.x = ox + (e.rawX - sx).toInt()
                                   p.y = oy + (e.rawY - sy).toInt()
-                                  wm.updateViewLayout(iv, p)
+                                  wm.updateViewLayout(c, p)
                               }
                           }
-                          true
                       }
-                      wm.addView(iv, p)
-                      texts.add(iv)
-                  } catch (e: Exception) {
-                      Toast.makeText(this, "No se pudo cargar la imagen", Toast.LENGTH_LONG).show()
+                      true
                   }
+              }
+
+              private fun cycleCamera() {
+                  closeCamera()
+                  camState = (camState + 1) % 3
+                  if (camState == 0) {
+                      Toast.makeText(this, "Cámara apagada", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      Toast.makeText(this, "Falta el permiso de cámara. Concédelo en Ajustes de la app.", Toast.LENGTH_LONG).show()
+                      camState = 0
+                      return
+                  }
+                  try {
+                      openCamera(camState == 1)
+                      Toast.makeText(this, if (camState == 1) "Cámara frontal" else "Cámara trasera", Toast.LENGTH_SHORT).show()
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Error de cámara: " + e.message, Toast.LENGTH_LONG).show()
+                      closeCamera()
+                      camState = 0
+                  }
+              }
+
+              private fun closeCamera() {
+                  try { camSession?.close() } catch (e: Exception) { }
+                  try { camDevice?.close() } catch (e: Exception) { }
+                  camSession = null
+                  camDevice = null
+                  camView?.let { try { wm.removeView(it) } catch (e: Exception) { } }
+                  camView = null
+              }
+
+              @SuppressLint("MissingPermission")
+              @Suppress("DEPRECATION")
+              private fun openCamera(front: Boolean) {
+                  val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  val want = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+                  val id = cm.cameraIdList.firstOrNull {
+                      cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == want
+                  }
+                  if (id == null) {
+                      Toast.makeText(this, "No hay esa cámara en este teléfono", Toast.LENGTH_LONG).show()
+                      camState = 0
+                      return
+                  }
+                  val ch = cm.getCameraCharacteristics(id)
+                  val sensor = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                  val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                  val sizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList() ?: emptyList()
+                  if (sizes.isEmpty()) {
+                      camState = 0
+                      return
+                  }
+                  val size = sizes.filter { it.width <= 1280 }.maxByOrNull { it.width * it.height } ?: sizes.first()
+
+                  val tv = TextureView(this)
+                  tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                      override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                          st.setDefaultBufferSize(size.width, size.height)
+                          val surface = Surface(st)
+                          cm.openCamera(id, object : CameraDevice.StateCallback() {
+                              override fun onOpened(cam: CameraDevice) {
+                                  if (camView == null) { cam.close(); return }
+                                  camDevice = cam
+                                  val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                  req.addTarget(surface)
+                                  cam.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+                                      override fun onConfigured(session: CameraCaptureSession) {
+                                          camSession = session
+                                          try { session.setRepeatingRequest(req.build(), null, null) } catch (e: Exception) { }
+                                      }
+                                      override fun onConfigureFailed(session: CameraCaptureSession) { }
+                                  }, null)
+                              }
+                              override fun onDisconnected(cam: CameraDevice) { cam.close() }
+                              override fun onError(cam: CameraDevice, error: Int) { cam.close() }
+                          }, Handler(Looper.getMainLooper()))
+                      }
+                      override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) { }
+                      override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                      override fun onSurfaceTextureUpdated(st: SurfaceTexture) { }
+                  }
+
+                  val dm = resources.displayMetrics
+                  val w = dm.widthPixels / 3f
+                  val ratio = size.height.toFloat() / size.width.toFloat()
+                  val d = Math.hypot(w.toDouble(), (w * ratio).toDouble()).toInt()
+                  camView = makeFloating(tv, w, ratio, sensor.toFloat(), dm.widthPixels - d - dp(8), dm.heightPixels - d - dp(200))
               }
 
               private fun clearTexts() {
