@@ -1518,11 +1518,7 @@ jobs:
                       val playBuf = ShortArray(frames * 2)
                       val micBuf = ShortArray(frames)
                       val pcm = ByteArray(frames * 4)
-                      val startNs = System.nanoTime()
-                      var pausedNs = 0L
-                      var pauseStartNs = 0L
-                      var wasPaused = false
-                      var lastPtsUs = -1L
+                      var totalFramesSent = 0L
 
                       play?.startRecording()
                       mic?.startRecording()
@@ -1532,15 +1528,8 @@ jobs:
 
                       while (active) {
                           if (paused) {
-                              if (!wasPaused) {
-                                  pauseStartNs = System.nanoTime()
-                                  wasPaused = true
-                              }
                               Thread.sleep(15)
                               continue
-                          } else if (wasPaused) {
-                              pausedNs += System.nanoTime() - pauseStartNs
-                              wasPaused = false
                           }
 
                           var mn = 0
@@ -1576,14 +1565,17 @@ jobs:
                           }
 
                           val useMic = micOn && mn > 0
+                          val validPlayFrames = pn / 2
+                          val validFrames = maxOf(if (useMic) mn else 0, validPlayFrames).coerceAtMost(frames)
+
                           for (i in 0 until frames) {
                               var l = 0f
                               var r = 0f
-                              if (pn >= 2 * i + 2) {
+                              if (i < validPlayFrames) {
                                   l += playBuf[2 * i].toFloat() * internalGain
                                   r += playBuf[2 * i + 1].toFloat() * internalGain
                               }
-                              if (useMic && mn > i) {
+                              if (useMic && i < mn) {
                                   val x = micBuf[i].toFloat() * micGain
                                   l += x
                                   r += x
@@ -1597,9 +1589,7 @@ jobs:
                           }
 
                           val byteCount = frames * 4
-                          var ptsUs = ((System.nanoTime() - startNs - pausedNs) / 1000L).coerceAtLeast(0L)
-                          if (ptsUs <= lastPtsUs) ptsUs = lastPtsUs + 1L
-                          lastPtsUs = ptsUs
+                          val ptsUs = (totalFramesSent * 1_000_000L) / rate
 
                           drain()
                           val idx = c.dequeueInputBuffer(20000)
@@ -1610,12 +1600,12 @@ jobs:
                                   ib.put(pcm, 0, byteCount)
                               }
                               c.queueInputBuffer(idx, 0, byteCount, ptsUs, 0)
+                              totalFramesSent += validFrames.coerceAtLeast(1)
                           }
                           drain()
                       }
 
-                      var finalPtsUs = ((System.nanoTime() - startNs - pausedNs) / 1000L).coerceAtLeast(0L)
-                      if (finalPtsUs <= lastPtsUs) finalPtsUs = lastPtsUs + 1L
+                      val finalPtsUs = (totalFramesSent * 1_000_000L) / rate
                       val eosIdx = c.dequeueInputBuffer(100000)
                       if (eosIdx >= 0) {
                           c.queueInputBuffer(eosIdx, 0, 0, finalPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
