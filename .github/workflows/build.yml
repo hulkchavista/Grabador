@@ -115,6 +115,7 @@ jobs:
           import android.os.Build
           import android.os.Bundle
           import android.provider.Settings
+          import android.widget.ScrollView
           import android.view.Gravity
           import android.widget.Button
           import android.widget.LinearLayout
@@ -141,7 +142,56 @@ jobs:
                   }
                   layout.addView(info)
                   layout.addView(btn)
-                  setContentView(layout)
+
+                  val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+
+                  val qualityBtn = Button(this)
+                  val qNames = arrayOf("Completa", "1080p", "720p")
+                  fun showQuality() {
+                      qualityBtn.text = "Calidad de video: " + qNames[prefs.getInt("quality", 0)]
+                  }
+                  qualityBtn.setOnClickListener {
+                      prefs.edit().putInt("quality", (prefs.getInt("quality", 0) + 1) % 3).apply()
+                      showQuality()
+                  }
+                  showQuality()
+                  layout.addView(qualityBtn)
+
+                  val offLabel = TextView(this)
+                  offLabel.gravity = Gravity.CENTER
+                  offLabel.textSize = 16f
+                  fun showOff() {
+                      offLabel.text = "Sincronía del audio: " + prefs.getInt("audio_offset", 120) + " ms"
+                  }
+                  fun changeOff(d: Int) {
+                      val v = (prefs.getInt("audio_offset", 120) + d).coerceIn(-400, 600)
+                      prefs.edit().putInt("audio_offset", v).apply()
+                      showOff()
+                  }
+                  showOff()
+                  val hint = TextView(this)
+                  hint.gravity = Gravity.CENTER
+                  hint.textSize = 13f
+                  hint.text = "Sube si el audio se oye ANTES que la imagen. Baja si se oye DESPUÉS."
+                  val offRow = LinearLayout(this)
+                  offRow.orientation = LinearLayout.HORIZONTAL
+                  offRow.gravity = Gravity.CENTER
+                  val minus = Button(this)
+                  minus.text = "−20"
+                  minus.setOnClickListener { changeOff(-20) }
+                  val plus = Button(this)
+                  plus.text = "+20"
+                  plus.setOnClickListener { changeOff(20) }
+                  offRow.addView(minus)
+                  offRow.addView(plus)
+                  layout.addView(offLabel)
+                  layout.addView(hint)
+                  layout.addView(offRow)
+
+                  val scroll = ScrollView(this)
+                  scroll.isFillViewport = true
+                  scroll.addView(layout)
+                  setContentView(scroll)
               }
 
               override fun onResume() {
@@ -325,6 +375,7 @@ jobs:
               private var barHidden = false
               private var pauseBtn: Button? = null
               private var micBtn: Button? = null
+              private var bubbleParams: WindowManager.LayoutParams? = null
               private var micOnState = true
               private var saving = false
               private var videoFile: File? = null
@@ -401,8 +452,19 @@ jobs:
               @Suppress("DEPRECATION")
               private fun startRecording(micOk: Boolean) {
                   val dm = resources.displayMetrics
-                  val w = dm.widthPixels / 2 * 2
-                  val h = dm.heightPixels / 2 * 2
+                  val q = getSharedPreferences("cfg", MODE_PRIVATE).getInt("quality", 0)
+                  val target = if (q == 1) 1080 else if (q == 2) 720 else 0
+                  var rw = dm.widthPixels
+                  var rh = dm.heightPixels
+                  val shortSide = Math.min(rw, rh)
+                  if (target > 0 && shortSide > target) {
+                      val f = target.toFloat() / shortSide
+                      rw = (rw * f).toInt()
+                      rh = (rh * f).toInt()
+                  }
+                  val w = rw / 2 * 2
+                  val h = rh / 2 * 2
+
 
                   val stamp = System.currentTimeMillis()
                   val vf = File(cacheDir, "v_" + stamp + ".mp4")
@@ -417,7 +479,7 @@ jobs:
                   r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
                   r.setVideoSize(w, h)
                   r.setVideoFrameRate(30)
-                  r.setVideoEncodingBitRate(8_000_000)
+                  r.setVideoEncodingBitRate((w.toLong() * h * 30 / 10).toInt().coerceIn(2_000_000, 12_000_000))
                   r.prepare()
 
                   display = projection!!.createVirtualDisplay(
@@ -428,7 +490,8 @@ jobs:
 
                   if (micOk) {
                       val af = File(cacheDir, "a_" + stamp + ".m4a")
-                      val m = AudioMixer(projection!!, af)
+                      val offset = getSharedPreferences("cfg", MODE_PRIVATE).getInt("audio_offset", 120)
+                      val m = AudioMixer(projection!!, af, offset)
                       m.micOn = micOnState
                       if (m.start()) {
                           mixer = m
@@ -676,6 +739,19 @@ jobs:
                   return lum < 0.45
               }
 
+              private fun bringBarToFront() {
+                  Handler(Looper.getMainLooper()).post {
+                      val b = bubble
+                      val bp = bubbleParams
+                      if (b != null && bp != null) {
+                          try {
+                              wm.removeViewImmediate(b)
+                              wm.addView(b, bp)
+                          } catch (e: Exception) { }
+                      }
+                  }
+              }
+
               private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
               private fun overlayParams(): WindowManager.LayoutParams {
@@ -725,6 +801,7 @@ jobs:
                   p.y = dp(80)
                   wm.addView(col, p)
                   bubble = col
+                  bubbleParams = p
               }
 
               private fun showInput() {
@@ -876,6 +953,7 @@ jobs:
                       true
                   }
                   wm.addView(tv, p)
+                  bringBarToFront()
                   texts.add(tv)
               }
 
@@ -932,6 +1010,12 @@ jobs:
                       val ratio = vh.toFloat() / vw.toFloat()
 
                       val mp = MediaPlayer()
+                      mp.setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                              .build()
+                      )
                       mp.setDataSource(pfd.fileDescriptor)
                       mp.isLooping = true
                       mp.setVolume(0f, 0f)
@@ -985,6 +1069,7 @@ jobs:
                   p.y = y
                   attachTransform(c, content, p, w, ratio, rot, onSize, onTap)
                   wm.addView(c, p)
+                  bringBarToFront()
                   return c
               }
 
@@ -1190,7 +1275,11 @@ jobs:
               }
           }
 
-          class AudioMixer(private val projection: MediaProjection, private val outFile: File) {
+          class AudioMixer(
+              private val projection: MediaProjection,
+              private val outFile: File,
+              private val offsetMs: Int
+          ) {
 
               @Volatile var micOn = true
               @Volatile var paused = false
@@ -1304,6 +1393,31 @@ jobs:
                       val micBuf = ShortArray(frames)
                       val pcm = ByteArray(frames * 4)
                       var total = 0L
+
+                      fun feed(data: ByteArray) {
+                          drain()
+                          val idx = c.dequeueInputBuffer(20000)
+                          if (idx >= 0) {
+                              val ib = c.getInputBuffer(idx)
+                              if (ib != null) {
+                                  ib.clear()
+                                  ib.put(data, 0, frames * 4)
+                              }
+                              c.queueInputBuffer(idx, 0, frames * 4, total * 1000000L / rate, 0)
+                              total += frames
+                          }
+                          drain()
+                      }
+
+                      var toSkip = 0
+                      if (offsetMs > 0) {
+                          val n = Math.round(offsetMs * rate / 1000f / frames)
+                          val silence = ByteArray(frames * 4)
+                          for (k in 0 until n) feed(silence)
+                      } else if (offsetMs < 0) {
+                          toSkip = Math.round(-offsetMs * rate / 1000f / frames)
+                      }
+
                       play?.startRecording()
                       mic?.startRecording()
 
@@ -1316,6 +1430,10 @@ jobs:
                           if (mr != null) mn = readChunk(mr, micBuf, frames)
                           if (pn == 0 && mn == 0) {
                               Thread.sleep(5)
+                              continue
+                          }
+                          if (toSkip > 0) {
+                              toSkip--
                               continue
                           }
                           if (paused) continue
@@ -1340,21 +1458,8 @@ jobs:
                               pcm[4 * i + 2] = (r and 0xFF).toByte()
                               pcm[4 * i + 3] = ((r shr 8) and 0xFF).toByte()
                           }
-
-                          drain()
-                          val idx = c.dequeueInputBuffer(20000)
-                          if (idx >= 0) {
-                              val ib = c.getInputBuffer(idx)
-                              if (ib != null) {
-                                  ib.clear()
-                                  ib.put(pcm, 0, frames * 4)
-                              }
-                              c.queueInputBuffer(idx, 0, frames * 4, total * 1000000L / rate, 0)
-                              total += frames
-                          }
-                          drain()
+                          feed(pcm)
                       }
-
                       val eosIdx = c.dequeueInputBuffer(100000)
                       if (eosIdx >= 0) {
                           c.queueInputBuffer(eosIdx, 0, 0, total * 1000000L / rate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
